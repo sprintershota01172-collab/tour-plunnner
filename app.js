@@ -116,7 +116,7 @@
     return unique;
   }
   function normalizeState(data){const s={...structuredClone(DEFAULTS),...data};s.id=data.id||id();s.hotels=Array.isArray(data.hotels)?data.hotels.map(h=>({...h?.id?{id:h.id}:{},name:h?.name||'',start:h?.start||'',end:h?.end||''})):structuredClone(DEFAULTS.hotels);s.meals=normalizeMeals(data.meals);s.daySummaries=normalizeDaySummaries(data.daySummaries);s.transfers=normalizeTransfers(data.transfers);s.places=Array.isArray(data.places)?data.places.map(p=>({...p,listType:isFood(p)?'food':'place',mealType:validMealType(p.mealType),reservationRequired:p.reservationRequired??!!p.booked})):[];s.groups=cleanGroupNames(Array.isArray(data.groups)?data.groups:[...CATEGORIES.map(c=>c.name),...s.places.map(p=>p.category)]);s.places=s.places.map(p=>({...p,category:s.groups.includes(p.category)?p.category:UNGROUPED}));s.packingItems=Array.isArray(data.packingItems)?data.packingItems:structuredClone(PACKING_DEFAULTS);s.todoItems=normalizeTodoItems(data.todoItems);s.souvenirs=normalizeSouvenirs(data.souvenirs);s.souvenirPeople=normalizeSouvenirPeople(data.souvenirPeople,s.souvenirs);s.souvenirOwners=normalizeSouvenirOwners(data.souvenirOwners);for(const item of s.souvenirs)if(!s.souvenirOwners.some(owner=>owner.id===item.ownerId))item.ownerId='';s.datesConfigured=hasTripDates(s)&&(typeof data.datesConfigured==='boolean'?data.datesConfigured:!!(s.destination?.trim()||s.hotels.some(h=>h.name)||s.places.some(p=>p.start!=null)));if(!s.datesConfigured){s.startDate='';s.endDate='';}return s;}
-  const TRANSFER_MODES={event:'予定',bus:'バス',walk:'徒歩',train:'電車',subway:'地下鉄',taxi:'タクシー',car:'車',shuttle:'シャトル',ferry:'船',other:'その他'};
+  const TRANSFER_MODES={event:'予定',flight:'飛行機',bus:'バス',walk:'徒歩',train:'電車',subway:'地下鉄',taxi:'タクシー',car:'車',shuttle:'シャトル',ferry:'船',other:'その他'};
   function transferMinutes(value){
     if(!/^([01]\d|2[0-3]):[0-5]\d$/.test(String(value||'')))return null;
     const [hour,minute]=value.split(':').map(Number);return hour*60+minute;
@@ -124,55 +124,101 @@
   function normalizeTransfers(raw){
     if(!Array.isArray(raw))return [];
     const ids=new Set();
-    return raw.filter(item=>item&&typeof item==='object'&&typeof item.id==='string'&&item.id&&!ids.has(item.id)&&ids.add(item.id)).map(item=>({
-      id:item.id.slice(0,120),day:Number(item.day),mode:TRANSFER_MODES[item.mode]?item.mode:'other',
-      start:Number(item.start),end:Number(item.end),
-      from:String(item.from||'').slice(0,100),to:String(item.to||'').slice(0,100),
-      line:String(item.line||'').slice(0,100),note:String(item.note||'').slice(0,240)
-    })).filter(item=>Number.isInteger(item.day)&&item.day>=0&&item.day<21&&Number.isInteger(item.start)&&Number.isInteger(item.end)&&item.start>=0&&item.end<=1440&&item.end>item.start);
+    return raw.filter(item=>item&&typeof item==='object'&&typeof item.id==='string'&&item.id&&!ids.has(item.id)&&ids.add(item.id)).map(item=>{
+      const mode=TRANSFER_MODES[item.mode]?item.mode:'other',day=Number(item.day),arrive=Number(item.arriveDay);
+      return {
+        id:item.id.slice(0,120),day,mode,
+        start:Number(item.start),end:Number(item.end),
+        // Flights may land on a later date, or "earlier" on the same date because of time zones.
+        arriveDay:mode==='flight'&&Number.isInteger(arrive)&&arrive>=day&&arrive<=day+2?arrive:day,
+        // Flights are fixed by default; any event can be fixed so it cannot be dragged.
+        locked:typeof item.locked==='boolean'?item.locked:mode==='flight',
+        from:String(item.from||'').slice(0,100),to:String(item.to||'').slice(0,100),
+        line:String(item.line||'').slice(0,100),note:String(item.note||'').slice(0,240)
+      };
+    }).filter(item=>Number.isInteger(item.day)&&item.day>=0&&item.day<21&&Number.isInteger(item.start)&&Number.isInteger(item.end)&&item.start>=0&&item.start<1440&&item.end>=0&&item.end<=1440
+      &&(item.arriveDay>item.day||item.end>item.start||item.mode==='flight'&&item.end!==item.start));
+  }
+  // A transfer occupies one block, or several when a flight crosses midnight / time zones.
+  function transferSegments(t){
+    const arrive=Number.isInteger(t.arriveDay)&&t.arriveDay>=t.day?t.arriveDay:t.day;
+    if(arrive===t.day&&t.end>t.start)return [{day:t.day,start:t.start,end:t.end,part:'whole'}];
+    const segments=[{day:t.day,start:t.start,end:1440,part:'depart'}];
+    for(let d=t.day+1;d<arrive;d++)segments.push({day:d,start:0,end:1440,part:'middle'});
+    if(t.end>0)segments.push({day:arrive,start:0,end:t.end,part:'arrive'});
+    return segments;
+  }
+  function transferSegmentsOn(t,day){return transferSegments(t).filter(s=>s.day===day);}
+  function transferIsMovable(t){return !t.locked&&transferSegments(t).length===1;}
+  function transferTitle(t){
+    if(t.mode==='event')return t.line||'予定';
+    if(t.mode==='flight')return '✈ '+(t.line||'フライト');
+    return transferLabel(t)+(t.line?' · '+t.line:'');
+  }
+  function flightArrivalNote(t){
+    const arrive=Number.isInteger(t.arriveDay)?t.arriveDay:t.day;
+    if(arrive>t.day)return arrive-t.day===1?'翌日':(arrive-t.day)+'日後';
+    if(t.end<=t.start)return '現地時間';
+    return '';
+  }
+  function transferTimeText(t){
+    if(t.mode!=='flight')return fmtTime(t.start)+'–'+fmtTime(t.end);
+    const note=flightArrivalNote(t);
+    return fmtTime(t.start)+'発 → '+(note?note+' ':'')+fmtTime(t.end)+'着';
   }
   function transferLabel(item){return TRANSFER_MODES[item.mode]||'移動';}
-  function transfersOn(day){return (state.transfers||[]).filter(t=>t.day===day).sort((a,b)=>a.start-b.start);}
+  function transferSortStart(t,day){return t.day===day?t.start:Math.min(...transferSegmentsOn(t,day).map(s=>s.start));}
+  function transfersOn(day){return (state.transfers||[]).filter(t=>transferSegmentsOn(t,day).length).sort((a,b)=>transferSortStart(a,day)-transferSortStart(b,day));}
+  function transferBlocks(day,start,end,idValue=''){
+    return (state.transfers||[]).some(t=>t.id!==idValue&&transferSegmentsOn(t,day).some(s=>start<s.end&&end>s.start));
+  }
   function transferConflict(day,start,end,idValue=''){
-    return (state.transfers||[]).some(t=>t.id!==idValue&&t.day===day&&start<t.end&&end>t.start)
+    return transferBlocks(day,start,end,idValue)
       ||state.places.some(p=>p.day===day&&p.start!=null&&start<p.start+(p.duration||60)&&end>p.start);
   }
-  function renderTransferRow(t){
+  function transferRecordConflict(t){return transferSegments(t).some(s=>transferConflict(s.day,s.start,s.end,t.id));}
+  function renderTransferRow(t,day=t.day){
     const conflict=transferConflictForDisplay(t);
     const route=[t.from,t.to].filter(Boolean).join(' → ');
-    const subtitle=[t.line,route].filter(Boolean).join(' · ');
-    return `<div class="itinerary-transfer ${conflict?'has-conflict':''}">
-      <time class="transfer-times">${fmtTime(t.start)}<span>↓</span>${fmtTime(t.end)}</time>
+    const flight=t.mode==='flight',arrivalRow=day!==t.day,note=flight?flightArrivalNote(t):'';
+    const times=flight
+      ?(arrivalRow?`<span class="flight-time-label">到着</span>${fmtTime(t.end)}`:`${fmtTime(t.start)}<span class="flight-time-label">発</span><span>↓</span>${fmtTime(t.end)}<span class="flight-time-label">着</span>`)
+      :`${fmtTime(t.start)}<span>↓</span>${fmtTime(t.end)}`;
+    const detail=flight?(arrivalRow?`${route||'到着地未設定'}（${fmtTime(t.end)}着）`:`${route||'区間未設定'}${note?` · 到着は${note}`:''}`):(route||(t.mode==='event'?'予定':'移動区間未設定'));
+    return `<div class="itinerary-transfer ${flight?'is-flight':''} ${t.locked?'is-locked':''} ${conflict?'has-conflict':''}">
+      <time class="transfer-times">${times}</time>
       <div class="transfer-copy">
-        <strong>${esc(t.mode==='event'?(t.line||'予定'):transferLabel(t)+(t.line?' · '+t.line:''))}</strong>
-        <span>${esc(route||(t.mode==='event'?'予定':'移動区間未設定'))}</span>
+        <strong>${t.locked?'<span class="transfer-lock" aria-label="固定">🔒</span>':''}${esc(transferTitle(t))}${arrivalRow?' · 到着':''}</strong>
+        <span>${esc(detail)}</span>
         ${t.note?`<small>${esc(t.note)}</small>`:''}
         ${conflict?'<em>ほかの予定と時間が重複</em>':''}
       </div>
-      <button type="button" class="transfer-edit" data-edit-transfer="${esc(t.id)}" aria-label="移動の予定を編集">編集</button>
+      <button type="button" class="transfer-edit" data-edit-transfer="${esc(t.id)}" aria-label="予定を編集">編集</button>
     </div>`;
   }
-  function transferConflictForDisplay(t){
-    return (state.transfers||[]).some(other=>other.id!==t.id&&other.day===t.day&&t.start<other.end&&t.end>other.start)
-      ||state.places.some(p=>p.day===t.day&&p.start!=null&&t.start<p.start+(p.duration||60)&&t.end>p.start);
-  }
+  function transferConflictForDisplay(t){return transferRecordConflict(t);}
   function renderBoardTransfers(){
     const inner=$('#timelineInner');
     for(const transfer of transfersOn(selectedDay)){
-      const start=Math.max(START_MIN,transfer.start),end=Math.min(END_MIN,transfer.end);
-      if(end<=start)continue;
-      const marker=document.createElement('div');
-      marker.className='timeline-transfer';marker.tabIndex=0;marker.setAttribute('role','button');
-      if(transferConflictForDisplay(transfer))marker.classList.add('has-conflict');
-      marker.dataset.editTransfer=transfer.id;
-      marker.title=transferLabel(transfer)+' '+fmtTime(transfer.start)+'〜'+fmtTime(transfer.end);
-      marker.style.top=((start-START_MIN)*PX_PER_MIN)+'px';
-      marker.style.height=Math.max(23,(end-start)*PX_PER_MIN-2)+'px';
-      const label=transfer.mode==='event'?(transfer.line||'予定'):transferLabel(transfer)+(transfer.line?' · '+transfer.line:'');
-      marker.innerHTML='<span class="transfer-marker-title">'+esc(fmtTime(transfer.start)+'  '+label)+'</span>'+
-        '<button type="button" class="transfer-resize-grip transfer-resize-grip--start" data-transfer-edge="start" aria-label="開始時刻を変更" hidden></button>'+
-        '<button type="button" class="transfer-resize-grip transfer-resize-grip--end" data-transfer-edge="end" aria-label="終了時刻を変更" hidden></button>';
-      inner.appendChild(marker);
+      const movable=transferIsMovable(transfer),flight=transfer.mode==='flight';
+      for(const segment of transferSegmentsOn(transfer,selectedDay)){
+        const start=Math.max(START_MIN,segment.start),end=Math.min(END_MIN,segment.end);
+        if(end<=start)continue;
+        const marker=document.createElement('div');
+        marker.className='timeline-transfer';marker.tabIndex=0;marker.setAttribute('role','button');
+        if(flight)marker.classList.add('is-flight');
+        if(!movable)marker.classList.add('is-locked');
+        if(transferConflictForDisplay(transfer))marker.classList.add('has-conflict');
+        marker.dataset.editTransfer=transfer.id;
+        marker.title=transferTitle(transfer)+' '+transferTimeText(transfer)+(movable?'':'（固定・動かせません）');
+        marker.style.top=((start-START_MIN)*PX_PER_MIN)+'px';
+        marker.style.height=Math.max(23,(end-start)*PX_PER_MIN-2)+'px';
+        const time=segment.part==='depart'?fmtTime(transfer.start)+'発':segment.part==='arrive'?fmtTime(transfer.end)+'着':segment.part==='middle'?'移動中':flight?fmtTime(transfer.start)+'発–'+fmtTime(transfer.end)+'着':fmtTime(transfer.start);
+        marker.innerHTML='<span class="transfer-marker-title">'+(movable?'':'<span class="transfer-lock" aria-hidden="true">🔒</span>')+esc(time+'  '+transferTitle(transfer))+'</span>'+
+          (movable?'<button type="button" class="transfer-resize-grip transfer-resize-grip--start" data-transfer-edge="start" aria-label="開始時刻を変更" hidden></button>'+
+          '<button type="button" class="transfer-resize-grip transfer-resize-grip--end" data-transfer-edge="end" aria-label="終了時刻を変更" hidden></button>':'');
+        inner.appendChild(marker);
+      }
     }
     refreshTransferSelection();
   }
@@ -202,6 +248,21 @@
     const record=(state.transfers||[]).find(t=>t.id===marker.dataset.editTransfer);
     if(!record)return;
     selectedTransferId=record.id;refreshTransferSelection();
+    if(!transferIsMovable(record)){
+      // Fixed events (flights etc.) never move by drag. A tap still opens the editor.
+      const pending={marker,record,pointerId:e.pointerId,x:e.clientX,y:e.clientY,timer:0,last:e};
+      transferPending=pending;
+      pending.timer=setTimeout(()=>{
+        if(transferPending!==pending)return;
+        clearTransferPending();transferSuppressClickUntil=Date.now()+500;
+        marker.classList.add('lock-shake');setTimeout(()=>marker.classList.remove('lock-shake'),400);
+        showToast('🔒 固定中の予定は動かせません（編集で変更）');
+      },320);
+      window.addEventListener('pointermove',onTransferPendingMove,{passive:false});
+      window.addEventListener('pointerup',onTransferPendingEnd);
+      window.addEventListener('pointercancel',onTransferPendingEnd);
+      return;
+    }
     const edge=e.target.closest('[data-transfer-edge]')?.dataset.transferEdge||'move';
     if(edge!=='move'){e.preventDefault();startTransferGesture(e,marker,record,edge);return;}
     // A normal tap still opens the edit form; a deliberate hold starts moving.
@@ -221,6 +282,7 @@
     const p=transferPending;if(!p||p.pointerId!==e.pointerId)return;
     p.last=e;
     const dx=e.clientX-p.x,dy=e.clientY-p.y;
+    if(!transferIsMovable(p.record)){if(Math.hypot(dx,dy)>11)clearTransferPending();return;}
     if(e.pointerType==='mouse'&&Math.hypot(dx,dy)>5){
       clearTransferPending();startTransferGesture(e,p.marker,p.record,'move');return;
     }
@@ -231,7 +293,7 @@
     if(transferPending&&transferPending.pointerId===e.pointerId)clearTransferPending();
   }
   function startTransferGesture(e,marker,record,edge){
-    if(transferGesture)return;
+    if(transferGesture||!transferIsMovable(record))return;
     const start=Math.max(START_MIN,Math.min(END_MIN-15,record.start));
     const end=Math.max(start+15,Math.min(END_MIN,record.end));
     transferGesture={
@@ -268,7 +330,7 @@
     g.marker.style.top=((start-START_MIN)*PX_PER_MIN)+'px';
     g.marker.style.height=Math.max(23,(end-start)*PX_PER_MIN-2)+'px';
     const record=state.transfers.find(t=>t.id===g.id);
-    const label=record?(record.mode==='event'?(record.line||'予定'):transferLabel(record)+(record.line?' · '+record.line:'')):'予定';
+    const label=record?transferTitle(record):'予定';
     g.marker.querySelector('.transfer-marker-title').textContent=fmtTime(start)+'–'+fmtTime(end)+'  '+label;
     $$('.day-tab').forEach(t=>t.classList.toggle('drag-hover',t===dayTarget));
   }
@@ -343,6 +405,8 @@
     }).join('');
     f.id.value=t?.id||'';f.day.value=String(t?.day??day);
     f.mode.value=t?.mode||'event';
+    f.locked.checked=t?!!t.locked:false;
+    renderTransferArriveOptions(t?.day??day,t?.arriveDay??t?.day??day);
     f.start.value=fmtTime(t?.start??(9*60));
     f.end.value=fmtTime(t?.end??(9*60+30));
     f.from.value=t?.from||'';f.to.value=t?.to||'';f.line.value=t?.line||'';f.note.value=t?.note||'';
@@ -350,7 +414,30 @@
     $('#deleteTransfer').hidden=!t;
     $('#transferDateLabel').textContent=fmtDate(dateAt(t?.day??day),{month:'long',day:'numeric',weekday:'short'});
     $('#transferError').hidden=true;
+    syncTransferFormMode(false);
     openModal($('#transferBackdrop'));
+  }
+  function renderTransferArriveOptions(dayValue,selected){
+    const f=$('#transferForm').elements,day=Number(dayValue)||0,options=[];
+    for(let d=day;d<Math.min(dayCount(),day+3);d++){
+      const label=fmtDate(dateAt(d),{month:'numeric',day:'numeric',weekday:'short'});
+      options.push(`<option value="${d}">${d===day?'出発と同じ日':d===day+1?'翌日':(d-day)+'日後'} · ${esc(label)}</option>`);
+    }
+    f.arriveDay.innerHTML=options.join('');
+    f.arriveDay.value=String(Math.max(day,Math.min(day+2,Number(selected)||day)));
+    if(!f.arriveDay.value)f.arriveDay.value=String(day);
+  }
+  function syncTransferFormMode(fromUser){
+    const f=$('#transferForm').elements,flight=f.mode.value==='flight';
+    $('#transferArriveWrap').hidden=!flight;
+    $('#transferFlightHint').hidden=!flight;
+    $('#transferLineLabel').textContent=flight?'便名・航空会社':'予定名・路線名';
+    f.line.placeholder=flight?'例：JL782（JAL）':'例：ディナー予約／TheBus 2番';
+    f.from.placeholder=flight?'例：成田空港（NRT）':'例：ホテル';
+    f.to.placeholder=flight?'例：ホノルル空港（HNL）':'例：ワイキキビーチ';
+    $('#transferStartLabel').textContent=flight?'出発時刻（現地）':'出発時刻';
+    $('#transferEndLabel').textContent=flight?'到着時刻（現地）':'到着時刻';
+    if(fromUser&&flight)f.locked.checked=true;
   }
   function saveTransfer(event){
     event.preventDefault();
@@ -358,16 +445,20 @@
     const start=transferMinutes(f.start.value),end=transferMinutes(f.end.value),day=Number(f.day.value);
     const error=$('#transferError');
     const fail=message=>{error.textContent=message;error.hidden=false;};
+    const mode=TRANSFER_MODES[f.mode.value]?f.mode.value:'other',flight=mode==='flight';
+    const arriveRaw=Number(f.arriveDay?.value),arriveDay=flight&&Number.isInteger(arriveRaw)&&arriveRaw>=day&&arriveRaw<=day+2&&arriveRaw<dayCount()?arriveRaw:day;
     if(!Number.isInteger(day)||day<0||day>=dayCount())return fail('日付を選び直してください');
-    if(start==null||end==null||end<=start)return fail('到着時刻は出発時刻より後にしてください');
-    if(transferConflict(day,start,end,f.id.value))return fail('同じ時間帯に別の予定があります。時刻を調整してください');
-    const record={id:f.id.value||id(),day,mode:TRANSFER_MODES[f.mode.value]?f.mode.value:'other',start,end,
+    if(start==null||end==null)return fail('時刻を入力してください');
+    if(!flight&&end<=start)return fail('到着時刻は出発時刻より後にしてください');
+    if(flight&&arriveDay===day&&end===start)return fail('出発時刻と到着時刻が同じです');
+    const record={id:f.id.value||id(),day,mode,start,end,arriveDay,locked:flight?(f.locked?f.locked.checked:true):!!f.locked?.checked,
       from:f.from.value.trim().slice(0,100),to:f.to.value.trim().slice(0,100),line:f.line.value.trim().slice(0,100),note:f.note.value.trim().slice(0,240)};
+    if(transferRecordConflict(record))return fail('同じ時間帯に別の予定があります。時刻を調整してください');
     undoSnapshot=structuredClone(state);undoMessage='移動の登録を戻しました';
     state.transfers=(state.transfers||[]).filter(t=>t.id!==record.id).concat(record);
     selectedDay=record.day;
     closeModal($('#transferBackdrop'));persist();renderTimeline();renderItinerary();
-    showToast('予定を保存しました');
+    showToast(flight?'フライトを保存しました':'予定を保存しました');
   }
   function deleteTransfer(){
     const idValue=$('#transferForm').elements.id.value;
@@ -385,9 +476,13 @@
     $('#quickAddTransfer').onclick=()=>openTransfer(selectedDay);
     $('#transferDaySelect').onchange=e=>{
       const day=Number(e.target.value);
-      if(Number.isInteger(day)&&day>=0&&day<dayCount())
+      if(Number.isInteger(day)&&day>=0&&day<dayCount()){
         $('#transferDateLabel').textContent=fmtDate(dateAt(day),{month:'long',day:'numeric',weekday:'short'});
+        const f=$('#transferForm').elements,offset=Math.max(0,Number(f.arriveDay.value)-Number(f.arriveDay.options[0]?.value||day));
+        renderTransferArriveOptions(day,day+offset);
+      }
     };
+    $('#transferForm').elements.mode.addEventListener('change',()=>syncTransferFormMode(true));
     $('#itineraryContent').addEventListener('click',e=>{
       const add=e.target.closest('[data-add-transfer]');
       if(add){openTransfer(Number(add.dataset.addTransfer));return;}
@@ -810,7 +905,7 @@
   function renderDays(){const count=dayCount();$('#autoArrange').disabled=!count;$('#dayClear').disabled=!count;if(!count){selectedDay=0;$('#dayTabs').innerHTML='';$('#dayContext').innerHTML=tripDatesButton();$('#selectedDateLabel').textContent='日程未設定';$('#placedCount').textContent='';renderDayMeals();return;}if(selectedDay>=count)selectedDay=count-1;$('#dayTabs').innerHTML=Array.from({length:count},(_,i)=>{const date=dateAt(i);return `<button class="day-tab ${i===selectedDay?'selected':''} ${state.places.some(p=>p.day===i&&p.start!=null)?'has-place':''}" data-day="${i}" role="tab" aria-selected="${i===selectedDay}"><span class="day-week">${i===0?'DAY 1':`DAY ${i+1}`}</span><b class="day-number">${date.getMonth()+1}/${date.getDate()}</b></button>`;}).join('');
     const stay=dateHotel(selectedDay),overview=daySummary(selectedDay);$('#dayContext').innerHTML=`<span class="hotel-symbol">${icon('bed')}</span><span class="day-context-hotel">${stay?`宿泊：${esc(stay.name)}`:'宿泊先未設定'}</span><span class="day-context-date">${fmtDate(dateAt(selectedDay),{month:'long',day:'numeric',weekday:'short'})}</span><button type="button" class="day-context-overview" data-edit-day-summary="${selectedDay}" title="${esc(overview||'その日の概要を書く')}">${overview?esc(overview):'＋ 概要'}</button>`;
     $('#selectedDateLabel').textContent=fmtDate(dateAt(selectedDay),{month:'long',day:'numeric',weekday:'short'});
-    $('#placedCount').textContent=`${state.places.filter(p=>p.day===selectedDay&&p.start!=null).length}件 · 移動${transfersOn(selectedDay).length}件`;renderDayMeals();
+    $('#placedCount').textContent=`${state.places.filter(p=>p.day===selectedDay&&p.start!=null).length}件 · 予定・移動${transfersOn(selectedDay).length}件`;renderDayMeals();
   }
   const START_MIN=6*60, END_MIN=23*60, PX_PER_HOUR=44, PX_PER_MIN=PX_PER_HOUR/60;
   function renderTimeline(){renderDays();const inner=$('#timelineInner');if(!hasTripDates()){selectedPieceId=null;inner.style.height='100%';inner.innerHTML=emptyTripMarkup();renderTimelineAdjuster();renderTray();return;}inner.innerHTML='';inner.style.height=`${(END_MIN-START_MIN)*PX_PER_MIN}px`;
@@ -854,9 +949,9 @@
     const count=dayCount();if(!count){$('#itineraryContent').innerHTML=emptyTripMarkup();return;}
     $('#itineraryContent').innerHTML=staySummary()+Array.from({length:count},(_,day)=>{
       const date=dateAt(day),stay=dateHotel(day),places=state.places.filter(p=>p.day===day&&p.start!=null).sort(sortPlaces);
-      const journeyItems=[...places.map(p=>({start:p.start,html:itineraryStop(p)})),...transfersOn(day).map(t=>({start:t.start,html:renderTransferRow(t)}))].sort((a,b)=>a.start-b.start);
+      const journeyItems=[...places.map(p=>({start:p.start,html:itineraryStop(p)})),...transfersOn(day).map(t=>({start:transferSortStart(t,day),html:renderTransferRow(t,day)}))].sort((a,b)=>a.start-b.start);
       const heading='<header class="itinerary-day-head"><span class="date-badge"><b>'+date.getDate()+'</b><small>'+new Intl.DateTimeFormat('ja-JP',{weekday:'short'}).format(date)+'</small></span><div class="itinerary-day-title"><h2>'+(day+1)+'日目</h2><p>'+fmtDate(date,{year:'numeric',month:'long',day:'numeric'})+'</p></div>'+(stay?'<span class="day-stay" title="この日の宿泊先">'+icon('bed')+esc(stay.name)+'</span>':'')+'</header>';
-      return '<article class="itinerary-day">'+heading+'<button type="button" class="itinerary-day-overview '+(daySummary(day)?'has-overview':'')+'" data-edit-day-summary="'+day+'" aria-label="'+(day+1)+'日目の概要を編集"><span class="day-overview-label">今日のテーマ</span><span class="day-overview-text">'+(daySummary(day)?esc(daySummary(day)):'＋ その日の概要を書く')+'</span><span class="day-overview-edit">'+(daySummary(day)?'編集':'追加')+'</span></button>'+mealsSummary(day)+'<button type="button" class="itinerary-transfer-add" data-add-transfer="'+day+'">＋ 移動・バスの時間</button>'+(journeyItems.length?'<div class="itinerary-stops">'+journeyItems.map(entry=>entry.html).join('')+'</div>':'<div class="itinerary-empty">まだ予定がありません</div>')+'</article>';
+      return '<article class="itinerary-day">'+heading+'<button type="button" class="itinerary-day-overview '+(daySummary(day)?'has-overview':'')+'" data-edit-day-summary="'+day+'" aria-label="'+(day+1)+'日目の概要を編集"><span class="day-overview-label">今日のテーマ</span><span class="day-overview-text">'+(daySummary(day)?esc(daySummary(day)):'＋ その日の概要を書く')+'</span><span class="day-overview-edit">'+(daySummary(day)?'編集':'追加')+'</span></button>'+mealsSummary(day)+'<button type="button" class="itinerary-transfer-add" data-add-transfer="'+day+'">＋ 予定・移動・フライト</button>'+(journeyItems.length?'<div class="itinerary-stops">'+journeyItems.map(entry=>entry.html).join('')+'</div>':'<div class="itinerary-empty">まだ予定がありません</div>')+'</article>';
     }).join('');
   }
   function itineraryStop(p){const c=cat(p.category);const query=p.latitude!=null&&p.longitude!=null?`${p.latitude},${p.longitude}`:[p.name,p.address].filter(Boolean).join(' ');const url=`https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(query)}`;return `<div class="itinerary-stop" data-pid="${esc(p.id)}"><time class="stop-time">${fmtTime(p.start)}</time><i class="stop-dot" style="--stop-color:${c.color}"></i><div class="stop-details"><h3><span>${esc(p.name)}</span><button type="button" class="stop-remove" data-unplan="${esc(p.id)}" aria-label="${esc(p.name)}を旅程から外す"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg></button></h3><p>${esc(p.category)}${validMealType(p.mealType)?' · '+MEAL_NAMES[p.mealType]:''} · ${p.duration||60}分${p.booked?' · 予約済み':p.reservationRequired?' · 要予約':''}${p.notes?`<br>${esc(p.notes)}`:''}</p><a class="map-link" href="${esc(url)}" target="_blank" rel="noopener">${icon('map')}${p.address?'場所を確認':'Googleマップで見る'}</a></div>${p.photos?.[0]?`<img class="stop-photo" src="${esc(p.photos[0])}" alt="">`:''}</div>`;}
@@ -1637,7 +1732,7 @@
     cleanupDrag();if(next){undoSnapshot=structuredClone(state);undoMessage='予定の移動を戻しました';Object.assign(place,next);if(next.day!=null)selectedDay=next.day;selectedPieceId=next.start==null?null:place.id;persist();renderAll();const el=$(`.timeline-piece[data-pid="${CSS.escape(place.id)}"]`);el?.classList.add('snap');if(navigator.vibrate)navigator.vibrate(12);checkMustGo();}
   }
   function dragError(el){el.classList.add('invalid');setTimeout(()=>el.classList.remove('invalid'),360);if(navigator.vibrate)navigator.vibrate([25,35,25]);showToast('その時間はほかの予定と重なります');}
-  function overlaps(day,start,duration,exclude){const end=start+duration;return state.places.some(p=>p.id!==exclude&&p.day===day&&p.start!=null&&start<p.start+(p.duration||60)&&end>p.start)||(state.transfers||[]).some(t=>t.day===day&&start<t.end&&end>t.start);}
+  function overlaps(day,start,duration,exclude){const end=start+duration;return state.places.some(p=>p.id!==exclude&&p.day===day&&p.start!=null&&start<p.start+(p.duration||60)&&end>p.start)||transferBlocks(day,start,end);}
   function mealPreferredTime(place){
     if(!isFood(place))return null;
     return {breakfast:8*60,lunch:12*60,dinner:18*60,cafe:15*60}[validMealType(place.mealType)]??(place.category==='カフェ'?15*60:12*60);
@@ -1678,7 +1773,7 @@
       lines.push(`${d+1}日目 · ${fmtDate(dateAt(d),{month:'numeric',day:'numeric',weekday:'short'})}${dateHotel(d)?` · ${dateHotel(d).name}`:''}`);
       const entries=[
         ...places.map(p=>({start:p.start,label:`${fmtTime(p.start)}  ${p.name} (${p.duration}分)`})),
-        ...transfersOn(d).map(t=>({start:t.start,label:`${fmtTime(t.start)}–${fmtTime(t.end)} ${transferLabel(t)} ${[t.from,t.to].filter(Boolean).join(' → ')}${t.line?' · '+t.line:''}`}))
+        ...transfersOn(d).map(t=>({start:transferSortStart(t,d),label:t.mode==='flight'?(t.day===d?`${transferTimeText(t)} ${transferTitle(t)} ${[t.from,t.to].filter(Boolean).join(' → ')}`:`${fmtTime(t.end)}着 ${transferTitle(t)} ${t.to||''}`).trim():`${fmtTime(t.start)}–${fmtTime(t.end)} ${transferLabel(t)} ${[t.from,t.to].filter(Boolean).join(' → ')}${t.line?' · '+t.line:''}`}))
       ].sort((x,y)=>x.start-y.start);
       if(entries.length)for(const entry of entries)lines.push('  '+entry.label);
       else lines.push('  予定なし');

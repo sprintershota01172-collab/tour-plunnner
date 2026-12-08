@@ -1,5 +1,5 @@
-const CACHE='tabi-planner-v117';
-const SHELL=['./flight-mark.svg?v=20261019-117','./invite-card-art.svg?v=20261019-117','./mobile-input.js?v=20261019-117','./line-share.html','./line-share.js?v=20261019-117','./line-invite.js?v=20261019-117','./index.html','./styles.css?v=20261019-117','./i18n.js?v=20261019-117','./app.js?v=20261019-117','./notifications.js?v=20261019-117','./date-range.js?v=20261019-117','./sync.js?v=20261019-117','./accounts.js?v=20261019-117','./account-ui.js?v=20261019-117','./account.css?v=20261019-117','./manifest.webmanifest?v=20261012-41','./icon.svg?v=20261012-41','./icon-192.png?v=20261012-41','./icon-512.png?v=20261012-41','./apple-touch-icon.png?v=20261012-41'];
+const CACHE='tabi-planner-v120';
+const SHELL=['./flight-mark.svg?v=20261208-120','./invite-card-art.svg?v=20261208-120','./mobile-input.js?v=20261208-120','./line-share.html','./line-share.js?v=20261208-120','./line-invite.js?v=20261208-120','./index.html','./styles.css?v=20261208-120','./i18n.js?v=20261208-120','./app.js?v=20261208-120','./notifications.js?v=20261208-120','./date-range.js?v=20261208-120','./sync.js?v=20261208-120','./accounts.js?v=20261208-120','./account-ui.js?v=20261208-120','./account.css?v=20261208-120','./manifest.webmanifest?v=20261012-41','./icon.svg?v=20261012-41','./icon-192.png?v=20261012-41','./icon-512.png?v=20261012-41','./apple-touch-icon.png?v=20261012-41'];
 // Only the essential offline app must succeed for activation. Optional image
 // files cannot make the whole offline installation fail.
 const OPTIONAL=SHELL.filter(file=>/flight-mark\.svg|invite-card-art\.svg|line-share\.html|line-share\.js|manifest\.webmanifest|icon\.svg|icon-192\.png|icon-512\.png|apple-touch-icon\.png/.test(file));
@@ -23,22 +23,20 @@ self.addEventListener('fetch',event=>{
     event.respondWith((async()=>{
       const cache=await caches.open(CACHE);
       const page=new URL(url.pathname.endsWith('/line-share.html')?'./line-share.html':'./index.html',self.registration.scope);
+      // Offline stays instant; online checks for a newly deployed HTML document.
       if(typeof navigator!=='undefined'&&navigator.onLine===false){
         return (await cache.match(page))||Response.error();
       }
-      // Online: fetch the newest HTML first so installed iPhones do not keep old UI.
       const controller=new AbortController();
-      const timer=setTimeout(()=>controller.abort(),1800);
+      const timeout=setTimeout(()=>controller.abort(),850);
       try{
         const response=await fetch(request,{signal:controller.signal,cache:'no-store'});
-        if(!response.ok)throw new Error('network navigation failed');
+        if(!response.ok)throw new Error('navigation fetch failed');
         if(response.type==='basic')await cache.put(page,response.clone());
         return response;
       }catch{
         return (await cache.match(page))||Response.error();
-      }finally{
-        clearTimeout(timer);
-      }
+      }finally{clearTimeout(timeout);}
     })());
     return;
   }

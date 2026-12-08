@@ -2452,3 +2452,29 @@ input:not([type="radio"]):not([type="checkbox"]),textarea,select{font-size:16px!
   #pages.pages>.page,#pages.pages>.page.is-active,.nav-item .nav-icon,
   .timeline-transfer{transition:none!important;animation:none!important}
 }
+
+/* flight + locked events */
+.timeline-transfer.is-flight{background:#e3eaf6;border:1px solid #7f98c4;color:#2b4677}
+.timeline-transfer.is-locked{cursor:default;border-style:solid;background-image:repeating-linear-gradient(135deg,rgba(255,255,255,.0) 0 7px,rgba(255,255,255,.45) 7px 9px)}
+.timeline-transfer.is-locked.is-selected{border-color:#5b74a3}
+.timeline-transfer .transfer-lock{margin-right:3px;font-size:9px}
+.timeline-transfer.lock-shake{animation:tabi-lock-shake .36s ease}
+@keyframes tabi-lock-shake{0%,100%{transform:translateX(0)}25%{transform:translateX(-4px)}50%{transform:translateX(4px)}75%{transform:translateX(-2px)}}
+.itinerary-transfer.is-flight{background:#edf1f9;border-left-color:#5f7db3}
+.itinerary-transfer.is-flight .transfer-times,.itinerary-transfer.is-flight .transfer-copy strong{color:#2f4a7a}
+.transfer-times .flight-time-label{font-size:8px;line-height:1;font-weight:600;opacity:.75}
+.transfer-copy .transfer-lock{margin-right:3px;font-size:10px}
+.transfer-lock-toggle{display:flex;gap:10px;align-items:flex-start;margin:4px 0 10px;padding:10px 12px;border:1px solid #d9e2dc;border-radius:12px;background:#f7faf8;cursor:pointer}
+.transfer-lock-toggle input{width:20px;height:20px;margin:2px 0 0;flex:none;accent-color:#2f5d8a}
+.transfer-lock-toggle span{display:flex;flex-direction:column;gap:2px}
+.transfer-lock-toggle b{font-size:13px}
+.transfer-lock-toggle small{font-size:11px;color:#6b7a72;line-height:1.4}
+.transfer-flight-hint{margin:-2px 0 8px;font-size:11px;line-height:1.5}
+#transferArriveWrap[hidden],#transferFlightHint[hidden]{display:none!important}
+@media(prefers-color-scheme:dark){
+ .timeline-transfer.is-flight{background:#2d3a52;color:#d5e1f6;border-color:#6880ad}
+ .itinerary-transfer.is-flight{background:#26324a;border-left-color:#6f8fc7}
+ .itinerary-transfer.is-flight .transfer-times,.itinerary-transfer.is-flight .transfer-copy strong{color:#cdd9f2}
+ .transfer-lock-toggle{background:#25332d;border-color:#506358}
+ .transfer-lock-toggle small{color:#a9c6b3}
+}
