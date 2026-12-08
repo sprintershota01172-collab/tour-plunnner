@@ -130,17 +130,19 @@
         id:item.id.slice(0,120),day,mode,
         start:Number(item.start),end:Number(item.end),
         // Flights may land on a later date, or "earlier" on the same date because of time zones.
-        arriveDay:mode==='flight'&&Number.isInteger(arrive)&&arrive>=day&&arrive<=day+2?arrive:day,
+        depTz:mode==='flight'&&validTz(item.depTz)?item.depTz:'',arrTz:mode==='flight'&&validTz(item.arrTz)?item.arrTz:'',
+        arriveDay:mode==='flight'&&Number.isInteger(arrive)&&arrive>=day-(validTz(item.depTz)&&validTz(item.arrTz)?1:0)&&arrive<=day+2?arrive:day,
         // Flights are fixed by default; any event can be fixed so it cannot be dragged.
         locked:typeof item.locked==='boolean'?item.locked:mode==='flight',
         from:String(item.from||'').slice(0,100),to:String(item.to||'').slice(0,100),
         line:String(item.line||'').slice(0,100),note:String(item.note||'').slice(0,240)
       };
-    }).filter(item=>Number.isInteger(item.day)&&item.day>=0&&item.day<21&&Number.isInteger(item.start)&&Number.isInteger(item.end)&&item.start>=0&&item.start<1440&&item.end>=0&&item.end<=1440
-      &&(item.arriveDay>item.day||item.end>item.start||item.mode==='flight'&&item.end!==item.start));
+    }).filter(item=>Number.isInteger(item.day)&&item.day>=0&&item.day<21&&Number.isInteger(item.start)&&Number.isInteger(item.end)&&item.start>=0&&item.start<3000&&item.end>=0&&item.end<=3000
+      &&(item.mode==='flight'?item.start<1440&&item.end<1440&&(item.arriveDay!==item.day||item.end!==item.start):item.end>item.start));
   }
   // A transfer occupies one block, or several when a flight crosses midnight / time zones.
   function transferSegments(t){
+    if(hasTzFlight(t)&&tzModel().active)return tzFlightSegments(t);
     const arrive=Number.isInteger(t.arriveDay)&&t.arriveDay>=t.day?t.arriveDay:t.day;
     if(arrive===t.day&&t.end>t.start)return [{day:t.day,start:t.start,end:t.end,part:'whole'}];
     const segments=[{day:t.day,start:t.start,end:1440,part:'depart'}];
@@ -150,6 +152,166 @@
   }
   function transferSegmentsOn(t,day){return transferSegments(t).filter(s=>s.day===day);}
   function transferIsMovable(t){return !t.locked&&transferSegments(t).length===1;}
+  function tStart(t){return t.mode==='flight'?fmtTime(t.start):fmtTime(t.start,t.day);}
+  function tEnd(t){return t.mode==='flight'?fmtTime(t.end):fmtTime(t.end,t.day);}
+  // ---------------------------------------------------------------- time zones
+  // Each trip date is one "sheet": a continuous stretch of real time. Minute 0 is local midnight in the
+  // time zone the day starts in. When a flight lands in another zone the sheet keeps counting, so a day
+  // flown east over the date line becomes longer (e.g. Tokyo 00:00 → Honolulu 24:00) and labels switch
+  // to the new local time at the arrival point. Without time-zone flights everything stays plain local time.
+  const TZ_PRESETS=[['Asia/Tokyo','日本'],['Pacific/Honolulu','ハワイ'],['Pacific/Guam','グアム'],['Asia/Seoul','韓国'],['Asia/Taipei','台湾'],['Asia/Shanghai','中国'],['Asia/Hong_Kong','香港'],['Asia/Manila','フィリピン'],['Asia/Ho_Chi_Minh','ベトナム'],['Asia/Bangkok','タイ'],['Asia/Singapore','シンガポール'],['Asia/Makassar','バリ'],['Asia/Kolkata','インド'],['Asia/Dubai','ドバイ'],['Australia/Sydney','シドニー'],['Pacific/Auckland','ニュージーランド'],['Europe/London','イギリス'],['Europe/Paris','フランス・中央ヨーロッパ'],['Europe/Helsinki','フィンランド・東ヨーロッパ'],['America/Los_Angeles','アメリカ西海岸'],['America/Denver','アメリカ山岳部'],['America/Chicago','アメリカ中部'],['America/New_York','アメリカ東海岸'],['America/Vancouver','バンクーバー'],['America/Cancun','カンクン'],['UTC','UTC']];
+  const TZ_GUESS=[[/ハワイ|ホノルル|ワイキキ|オアフ|マウイ|カウアイ|hawaii|honolulu|waikiki/i,'Pacific/Honolulu'],[/グアム|guam/i,'Pacific/Guam'],[/韓国|ソウル|釜山|seoul|korea/i,'Asia/Seoul'],[/台湾|台北|台南|高雄|taipei|taiwan/i,'Asia/Taipei'],[/香港|hong ?kong/i,'Asia/Hong_Kong'],[/中国|上海|北京|shanghai|beijing/i,'Asia/Shanghai'],[/セブ|マニラ|フィリピン|cebu|manila/i,'Asia/Manila'],[/ベトナム|ダナン|ハノイ|ホーチミン|vietnam/i,'Asia/Ho_Chi_Minh'],[/タイ|バンコク|プーケット|thai|bangkok/i,'Asia/Bangkok'],[/シンガポール|singapore/i,'Asia/Singapore'],[/バリ|bali/i,'Asia/Makassar'],[/ドバイ|dubai/i,'Asia/Dubai'],[/シドニー|オーストラリア|sydney|australia/i,'Australia/Sydney'],[/ロンドン|イギリス|london/i,'Europe/London'],[/パリ|フランス|イタリア|ローマ|スペイン|ドイツ|paris|rome|italy/i,'Europe/Paris'],[/ニューヨーク|new york/i,'America/New_York'],[/ロサンゼルス|サンフランシスコ|ラスベガス|シアトル|los angeles|san francisco|las vegas/i,'America/Los_Angeles'],[/カンクン|cancun/i,'America/Cancun']];
+  const tzFormatters=new Map();
+  function tzFormatter(tz){let f=tzFormatters.get(tz);if(!f){f=new Intl.DateTimeFormat('en-US',{timeZone:tz,hourCycle:'h23',year:'numeric',month:'numeric',day:'numeric',hour:'numeric',minute:'numeric'});tzFormatters.set(tz,f);}return f;}
+  function validTz(tz){if(typeof tz!=='string'||!tz||tz.length>64)return false;try{tzFormatter(tz);return true;}catch{return false;}}
+  function tzParts(ms,tz){const o={};for(const part of tzFormatter(tz).formatToParts(new Date(ms)))o[part.type]=part.value;return {y:+o.year,m:+o.month,d:+o.day,h:(+o.hour)%24,min:+o.minute};}
+  function tzOffsetMin(tz,ms){const t=tzParts(ms,tz);return Math.round((Date.UTC(t.y,t.m-1,t.d,t.h,t.min)-Math.floor(ms/60000)*60000)/60000);}
+  function zonedMs(key,minutes,tz){const [y,m,d]=String(key).split('-').map(Number);const guess=Date.UTC(y,m-1,d)+minutes*60000;let ms=guess-tzOffsetMin(tz,guess)*60000;ms=guess-tzOffsetMin(tz,ms)*60000;return ms;}
+  function tzName(tz){const preset=TZ_PRESETS.find(x=>x[0]===tz);return preset?preset[1]:String(tz||'').split('/').pop().replace(/_/g,' ');}
+  function tzUtcText(tz,ms){const o=tzOffsetMin(tz,ms),abs=Math.abs(o);return 'UTC'+(o<0?'−':'+')+Math.floor(abs/60)+(abs%60?':'+String(abs%60).padStart(2,'0'):'');}
+  function tzDiffText(minutes){if(!minutes)return '時差なし';const abs=Math.abs(minutes);return '時差'+(minutes<0?'−':'+')+Math.floor(abs/60)+'時間'+(abs%60?abs%60+'分':'');}
+  function deviceTz(){try{return Intl.DateTimeFormat().resolvedOptions().timeZone||'Asia/Tokyo';}catch{return 'Asia/Tokyo';}}
+  function guessDestinationTz(){const text=String(state.destination||'');for(const [re,tz] of TZ_GUESS)if(re.test(text))return tz;return '';}
+  function dayKeyAt(index){return dateKey(dateAt(index));}
+  function hasTzFlight(t){return !!t&&t.mode==='flight'&&validTz(t.depTz)&&validTz(t.arrTz);}
+  function flightDepMs(t){return zonedMs(dayKeyAt(t.day),t.start,t.depTz);}
+  function flightArrMs(t){return zonedMs(dayKeyAt(t.arriveDay),t.end,t.arrTz);}
+  function computeFlightArrival(day,start,end,depTz,arrTz){
+    const depMs=zonedMs(dayKeyAt(day),start,depTz);let best=null;
+    for(let d=day-1;d<=day+2;d++){
+      const arrMs=zonedMs(dayKeyAt(d),end,arrTz),minutes=Math.round((arrMs-depMs)/60000);
+      if(minutes>0&&minutes<=22*60&&(!best||minutes<best.minutes))best={arriveDay:d,minutes,depMs,arrMs};
+    }
+    return best;
+  }
+  let tzMemo=null;
+  function tzModel(){
+    const transfers=state.transfers||[];
+    if(tzMemo&&tzMemo.state===state&&tzMemo.transfers===transfers&&tzMemo.len===transfers.length&&tzMemo.startDate===state.startDate&&tzMemo.endDate===state.endDate)return tzMemo;
+    const m={state,transfers,len:transfers.length,startDate:state.startDate,endDate:state.endDate,active:false,flights:[],zones:[],sheets:new Map(),segs:new Map()};
+    tzMemo=m;
+    const list=transfers.filter(hasTzFlight);
+    if(!list.length||!hasTripDates())return m;
+    m.flights=list.map(t=>({t,dep:flightDepMs(t),arr:flightArrMs(t)})).filter(f=>Number.isFinite(f.dep)&&f.arr>f.dep).sort((x,y)=>x.dep-y.dep);
+    if(!m.flights.length)return m;
+    m.active=true;
+    let tz=m.flights[0].t.depTz,from=-Infinity;
+    for(const f of m.flights)if(f.t.arrTz!==tz){m.zones.push({from,to:f.arr,tz});from=f.arr;tz=f.t.arrTz;}
+    m.zones.push({from,to:Infinity,tz});
+    // Build every sheet in order so a later date never reaches back into an earlier one.
+    let prevEnd=-Infinity;
+    for(let d=-1;d<=dayCount()+1;d++){
+      const key=dayKeyAt(d),next=dayKeyAt(d+1),pieces=[];
+      for(const z of m.zones){const pa=Math.max(z.from,zonedMs(key,0,z.tz),prevEnd),pb=Math.min(z.to,zonedMs(next,0,z.tz));if(pa<pb)pieces.push({a:pa,b:pb,tz:z.tz});}
+      let sheet;
+      if(!pieces.length){const at=Math.max(prevEnd,zonedMs(key,0,m.zones[0].tz));const ztz=tzAtIn(m,at);sheet={zero:zonedMs(key,0,ztz),startMin:0,endMin:0,tzStart:ztz,tzEnd:ztz,split:false,skipped:true,changes:[],startsAtMidnight:false,endsAtMidnight:false};}
+      else{
+        const first=pieces[0],last=pieces[pieces.length-1],zero=zonedMs(key,0,first.tz),toMin=ms=>Math.round((ms-zero)/60000);
+        const changes=m.zones.filter(z=>z.from>first.a&&z.from<last.b).map(z=>({min:toMin(z.from),tz:z.tz,from:tzAtIn(m,z.from-1),ms:z.from}));
+        sheet={zero,startMin:toMin(first.a),endMin:toMin(last.b),tzStart:first.tz,tzEnd:last.tz,split:changes.length>0,skipped:false,changes,
+          startsAtMidnight:first.a===zero,endsAtMidnight:last.b===zonedMs(next,0,last.tz)};
+        prevEnd=last.b;
+      }
+      m.sheets.set(d,sheet);
+    }
+    return m;
+  }
+  function tzAtIn(m,ms){for(const z of m.zones)if(ms>=z.from&&ms<z.to)return z.tz;return m.zones[m.zones.length-1]?.tz||deviceTz();}
+  function tzActive(){return tzModel().active;}
+  function tzAtMs(ms){return tzAtIn(tzModel(),ms);}
+  function daySheet(day){
+    const m=tzModel();
+    if(!m.active)return {legacy:true,startMin:0,endMin:1440,split:false,changes:[],startsAtMidnight:true,endsAtMidnight:true};
+    return m.sheets.get(day)||{legacy:true,startMin:0,endMin:1440,split:false,changes:[],startsAtMidnight:true,endsAtMidnight:true};
+  }
+  function sheetSig(day){const s=daySheet(day);return s.legacy?'L':[s.zero,s.startMin,s.endMin,s.tzStart,s.tzEnd].join('|');}
+  function sheetLocal(day,minute){
+    const s=daySheet(day);
+    if(s.legacy)return {min:((Math.round(minute)%1440)+1440)%1440,tz:''};
+    const ms=s.zero+minute*60000,tz=tzAtMs(ms),t=tzParts(ms,tz);
+    return {min:t.h*60+t.min,tz};
+  }
+  function localToSheet(day,localMin,tz){
+    const s=daySheet(day);
+    if(s.legacy||!validTz(tz))return localMin;
+    return Math.round((zonedMs(dayKeyAt(day),localMin,tz)-s.zero)/60000);
+  }
+  // Visible timeline range in sheet minutes: normally 06:00–23:00 local.
+  function dayRange(day){
+    const s=daySheet(day);
+    if(s.legacy)return [6*60,23*60];
+    if(s.skipped)return [6*60,23*60];
+    let from=s.startsAtMidnight?Math.max(s.startMin,6*60):Math.floor(s.startMin/15)*15;
+    let to=s.endsAtMidnight?s.endMin-60:Math.ceil(s.endMin/15)*15;
+    for(const p of state.places)if(p.day===day&&p.start!=null){from=Math.min(from,p.start);to=Math.max(to,p.start+(p.duration||60));}
+    for(const t of state.transfers||[])if(t.mode!=='flight'&&t.day===day){from=Math.min(from,t.start);to=Math.max(to,t.end);}
+    from=Math.floor(from/15)*15;to=Math.ceil(Math.max(to,from+60)/15)*15;
+    return [from,to];
+  }
+  function timelineHourMarks(day){
+    const marks=[];
+    if(daySheet(day).legacy){for(let t=START_MIN;t<=END_MIN;t+=60)marks.push(t);return marks;}
+    for(let t=START_MIN;t<=END_MIN;t+=15)if(sheetLocal(day,t).min%60===0)marks.push(t);
+    if(marks[marks.length-1]!==END_MIN)marks.push(END_MIN);
+    return marks;
+  }
+  function dayTzText(day){
+    const s=daySheet(day);if(s.legacy)return '';
+    return s.split?` · 🕐${tzName(s.tzStart)}→${tzName(s.tzEnd)}時間`:` · 🕐${tzName(s.tzEnd)}時間`;
+  }
+  function dayTzBanner(day){
+    const s=daySheet(day);if(s.legacy||!s.split)return '';
+    const c=s.changes[0],diff=tzOffsetMin(c.tz,c.ms)-tzOffsetMin(c.from,c.ms);
+    return `<div class="itinerary-tz-note">🕐 この日は<b>${esc(tzName(c.from))}時間</b>から<b>${esc(tzName(c.tz))}時間</b>に切り替わります（${esc(tzDiffText(diff))}）。到着後の時刻は${esc(tzName(c.tz))}の現地時間です。</div>`;
+  }
+  function renderTzDividers(inner){
+    const s=daySheet(selectedDay);if(s.legacy)return;
+    for(const c of s.changes){
+      if(c.min<START_MIN||c.min>END_MIN)continue;
+      const diff=tzOffsetMin(c.tz,c.ms)-tzOffsetMin(c.from,c.ms);
+      const line=document.createElement('div');line.className='tz-divider';line.style.top=((c.min-START_MIN)*PX_PER_MIN)+'px';
+      line.innerHTML='<span>🕐 ここから'+esc(tzName(c.tz))+'時間（'+esc(tzDiffText(diff))+'）</span>';
+      inner.appendChild(line);
+    }
+  }
+  function tzFlightSegments(t){
+    const m=tzModel(),key=[t.id,t.day,t.start,t.arriveDay,t.end,t.depTz,t.arrTz].join('|');
+    if(m.segs.has(key))return m.segs.get(key);
+    const dep=flightDepMs(t),arr=flightArrMs(t),out=[];
+    if(arr>dep)for(let d=Math.max(0,Math.min(t.day,t.arriveDay)-1);d<=Math.min(dayCount()-1,Math.max(t.day,t.arriveDay)+1);d++){
+      const s=daySheet(d);if(s.legacy||s.skipped)continue;
+      const lo=s.zero+s.startMin*60000,hi=s.zero+s.endMin*60000;
+      const sa=Math.max(dep,lo),sb=Math.min(arr,hi),hasDep=dep>=lo&&dep<hi,hasArr=arr>lo&&arr<=hi||arr===lo;
+      if(sa<sb||hasArr&&sa===sb)out.push({day:d,start:Math.round((sa-s.zero)/60000),end:Math.round((Math.max(sa,sb)-s.zero)/60000),part:hasDep&&hasArr?'whole':hasDep?'depart':hasArr?'arrive':'middle'});
+    }
+    m.segs.set(key,out);return out;
+  }
+  // When flights change the shape of a day, keep every placed item at the same local wall-clock time.
+  function captureLocalTimes(){
+    const items=[];
+    for(const p of state.places)if(p.start!=null&&Number.isInteger(p.day))items.push({obj:p,key:'start',orig:p.start,day:p.day,sig:sheetSig(p.day),local:sheetLocal(p.day,p.start),split:daySheet(p.day).split});
+    for(const t of state.transfers||[])if(t.mode!=='flight')for(const k of ['start','end'])items.push({obj:t,key:k,orig:t[k],day:t.day,sig:sheetSig(t.day),local:sheetLocal(t.day,t[k]),split:daySheet(t.day).split});
+    return items;
+  }
+  function restoreLocalTimes(items){
+    let moved=0;const pending=new Map();
+    for(const item of items){
+      if(sheetSig(item.day)===item.sig)continue;
+      const s=daySheet(item.day);let tz=s.tzEnd;
+      if(s.legacy)tz='';
+      else if(s.split){
+        if(item.split&&[s.tzStart,s.tzEnd].includes(item.local.tz))tz=item.local.tz;
+        else{const arrivalLocal=sheetLocal(item.day,s.changes[0].min).min;tz=item.local.min>=arrivalLocal?s.tzEnd:s.tzStart;}
+      }
+      // A transfer keeps its start and end in the same zone.
+      if(item.key==='end'&&pending.has(item.obj))tz=pending.get(item.obj);
+      if(item.key==='start')pending.set(item.obj,tz);
+      const next=s.legacy?item.local.min:localToSheet(item.day,item.local.min,tz);
+      if(item.key==='end'&&next<=item.obj.start)continue;
+      if(next!==item.obj[item.key]){item.obj[item.key]=next;moved++;}
+    }
+    return moved;
+  }
   function transferTitle(t){
     if(t.mode==='event')return t.line||'予定';
     if(t.mode==='flight')return '✈ '+(t.line||'フライト');
@@ -158,16 +320,18 @@
   function flightArrivalNote(t){
     const arrive=Number.isInteger(t.arriveDay)?t.arriveDay:t.day;
     if(arrive>t.day)return arrive-t.day===1?'翌日':(arrive-t.day)+'日後';
+    if(arrive<t.day)return '前日';
+    if(hasTzFlight(t))return '';
     if(t.end<=t.start)return '現地時間';
     return '';
   }
   function transferTimeText(t){
-    if(t.mode!=='flight')return fmtTime(t.start)+'–'+fmtTime(t.end);
+    if(t.mode!=='flight')return tStart(t)+'–'+tEnd(t);
     const note=flightArrivalNote(t);
-    return fmtTime(t.start)+'発 → '+(note?note+' ':'')+fmtTime(t.end)+'着';
+    return tStart(t)+'発 → '+(note?note+' ':'')+tEnd(t)+'着';
   }
   function transferLabel(item){return TRANSFER_MODES[item.mode]||'移動';}
-  function transferSortStart(t,day){return t.day===day?t.start:Math.min(...transferSegmentsOn(t,day).map(s=>s.start));}
+  function transferSortStart(t,day){const segs=transferSegmentsOn(t,day);return segs.length?Math.min(...segs.map(s=>s.start)):t.start;}
   function transfersOn(day){return (state.transfers||[]).filter(t=>transferSegmentsOn(t,day).length).sort((a,b)=>transferSortStart(a,day)-transferSortStart(b,day));}
   function transferBlocks(day,start,end,idValue=''){
     return (state.transfers||[]).some(t=>t.id!==idValue&&transferSegmentsOn(t,day).some(s=>start<s.end&&end>s.start));
@@ -182,9 +346,9 @@
     const route=[t.from,t.to].filter(Boolean).join(' → ');
     const flight=t.mode==='flight',arrivalRow=day!==t.day,note=flight?flightArrivalNote(t):'';
     const times=flight
-      ?(arrivalRow?`<span class="flight-time-label">到着</span>${fmtTime(t.end)}`:`${fmtTime(t.start)}<span class="flight-time-label">発</span><span>↓</span>${fmtTime(t.end)}<span class="flight-time-label">着</span>`)
-      :`${fmtTime(t.start)}<span>↓</span>${fmtTime(t.end)}`;
-    const detail=flight?(arrivalRow?`${route||'到着地未設定'}（${fmtTime(t.end)}着）`:`${route||'区間未設定'}${note?` · 到着は${note}`:''}`):(route||(t.mode==='event'?'予定':'移動区間未設定'));
+      ?(arrivalRow?`<span class="flight-time-label">到着</span>${tEnd(t)}`:`${tStart(t)}<span class="flight-time-label">発</span><span>↓</span>${tEnd(t)}<span class="flight-time-label">着</span>`)
+      :`${tStart(t)}<span>↓</span>${tEnd(t)}`;
+    const detail=flight?(arrivalRow?`${route||'到着地未設定'}（${tEnd(t)}着）`:`${route||'区間未設定'}${note?` · 到着は${note}`:''}`):(route||(t.mode==='event'?'予定':'移動区間未設定'));
     return `<div class="itinerary-transfer ${flight?'is-flight':''} ${t.locked?'is-locked':''} ${conflict?'has-conflict':''}">
       <time class="transfer-times">${times}</time>
       <div class="transfer-copy">
@@ -202,7 +366,7 @@
     for(const transfer of transfersOn(selectedDay)){
       const movable=transferIsMovable(transfer),flight=transfer.mode==='flight';
       for(const segment of transferSegmentsOn(transfer,selectedDay)){
-        const start=Math.max(START_MIN,segment.start),end=Math.min(END_MIN,segment.end);
+        const start=Math.max(START_MIN,segment.start),end=Math.min(END_MIN,segment.part==='arrive'&&segment.end<=segment.start?segment.start+30:segment.end);
         if(end<=start)continue;
         const marker=document.createElement('div');
         marker.className='timeline-transfer';marker.tabIndex=0;marker.setAttribute('role','button');
@@ -213,7 +377,7 @@
         marker.title=transferTitle(transfer)+' '+transferTimeText(transfer)+(movable?'':'（固定・動かせません）');
         marker.style.top=((start-START_MIN)*PX_PER_MIN)+'px';
         marker.style.height=Math.max(23,(end-start)*PX_PER_MIN-2)+'px';
-        const time=segment.part==='depart'?fmtTime(transfer.start)+'発':segment.part==='arrive'?fmtTime(transfer.end)+'着':segment.part==='middle'?'移動中':flight?fmtTime(transfer.start)+'発–'+fmtTime(transfer.end)+'着':fmtTime(transfer.start);
+        const time=segment.part==='depart'?tStart(transfer)+'発':segment.part==='arrive'?tEnd(transfer)+'着':segment.part==='middle'?'移動中':flight?tStart(transfer)+'発–'+tEnd(transfer)+'着':tStart(transfer);
         marker.innerHTML='<span class="transfer-marker-title">'+(movable?'':'<span class="transfer-lock" aria-hidden="true">🔒</span>')+esc(time+'  '+transferTitle(transfer))+'</span>'+
           (movable?'<button type="button" class="transfer-resize-grip transfer-resize-grip--start" data-transfer-edge="start" aria-label="開始時刻を変更" hidden></button>'+
           '<button type="button" class="transfer-resize-grip transfer-resize-grip--end" data-transfer-edge="end" aria-label="終了時刻を変更" hidden></button>':'');
@@ -331,7 +495,7 @@
     g.marker.style.height=Math.max(23,(end-start)*PX_PER_MIN-2)+'px';
     const record=state.transfers.find(t=>t.id===g.id);
     const label=record?transferTitle(record):'予定';
-    g.marker.querySelector('.transfer-marker-title').textContent=fmtTime(start)+'–'+fmtTime(end)+'  '+label;
+    g.marker.querySelector('.transfer-marker-title').textContent=fmtTime(start,selectedDay)+'–'+fmtTime(end,selectedDay)+'  '+label;
     $$('.day-tab').forEach(t=>t.classList.toggle('drag-hover',t===dayTarget));
   }
   function onTransferGestureMove(e){
@@ -406,9 +570,13 @@
     f.id.value=t?.id||'';f.day.value=String(t?.day??day);
     f.mode.value=t?.mode||'event';
     f.locked.checked=t?!!t.locked:false;
-    renderTransferArriveOptions(t?.day??day,t?.arriveDay??t?.day??day);
-    f.start.value=fmtTime(t?.start??(9*60));
-    f.end.value=fmtTime(t?.end??(9*60+30));
+    const sheet=daySheet(t?.day??day),home=tzModel().flights[0]?.t.depTz||deviceTz();
+    let depTz=t?.depTz||(sheet.legacy?home:sheet.tzEnd),arrTz=t?.arrTz||'';
+    if(!arrTz){const dest=guessDestinationTz()||tzModel().zones.map(z=>z.tz).find(z=>z!==depTz)||'';arrTz=depTz!==home?home:(dest||depTz);}
+    renderTzOptions(f.depTz,depTz);renderTzOptions(f.arrTz,arrTz);
+    if(t&&t.mode==='flight'){f.start.value=fmtTime(t.start);f.end.value=fmtTime(t.end);}
+    else{f.start.value=t?fmtTime(t.start,t.day):'09:00';f.end.value=t?fmtTime(t.end,t.day):'09:30';}
+    renderZoneOptions(t?.day??day,t&&t.mode!=='flight'?sheetLocal(t.day,t.start).tz:'');
     f.from.value=t?.from||'';f.to.value=t?.to||'';f.line.value=t?.line||'';f.note.value=t?.note||'';
     $('#transferTitle').textContent=t?'予定を編集':'予定を登録';
     $('#deleteTransfer').hidden=!t;
@@ -417,55 +585,88 @@
     syncTransferFormMode(false);
     openModal($('#transferBackdrop'));
   }
-  function renderTransferArriveOptions(dayValue,selected){
-    const f=$('#transferForm').elements,day=Number(dayValue)||0,options=[];
-    for(let d=day;d<Math.min(dayCount(),day+3);d++){
-      const label=fmtDate(dateAt(d),{month:'numeric',day:'numeric',weekday:'short'});
-      options.push(`<option value="${d}">${d===day?'出発と同じ日':d===day+1?'翌日':(d-day)+'日後'} · ${esc(label)}</option>`);
-    }
-    f.arriveDay.innerHTML=options.join('');
-    f.arriveDay.value=String(Math.max(day,Math.min(day+2,Number(selected)||day)));
-    if(!f.arriveDay.value)f.arriveDay.value=String(day);
+  function renderTzOptions(select,value){
+    const at=hasTripDates()?zonedMs(dayKeyAt(0),12*60,'UTC'):Date.now();
+    const list=TZ_PRESETS.map(x=>x[0]);if(validTz(value)&&!list.includes(value))list.unshift(value);
+    select.innerHTML=list.map(tz=>`<option value="${esc(tz)}">${esc(tzName(tz))}（${esc(tzUtcText(tz,at))}）</option>`).join('');
+    select.value=validTz(value)?value:'Asia/Tokyo';
+  }
+  function renderZoneOptions(day,value){
+    const f=$('#transferForm').elements,s=daySheet(Number(day)||0),wrap=$('#transferZoneWrap');
+    if(s.legacy||!s.split){wrap.hidden=true;f.zone.innerHTML='';return;}
+    f.zone.innerHTML=[s.tzStart,s.tzEnd].map((tz,i)=>`<option value="${esc(tz)}">${esc(tzName(tz))}時間（${i?'到着後':'出発前'}）</option>`).join('');
+    f.zone.value=value&&[s.tzStart,s.tzEnd].includes(value)?value:s.tzEnd;
+    wrap.hidden=f.mode.value==='flight';
+  }
+  function flightFormResult(){
+    const f=$('#transferForm').elements,day=Number(f.day.value),start=transferMinutes(f.start.value),end=transferMinutes(f.end.value);
+    if(!Number.isInteger(day)||start==null||end==null||!validTz(f.depTz.value)||!validTz(f.arrTz.value))return null;
+    return computeFlightArrival(day,start,end,f.depTz.value,f.arrTz.value);
+  }
+  function updateFlightSummary(){
+    const f=$('#transferForm').elements,box=$('#flightSummary');
+    if(f.mode.value!=='flight'){box.hidden=true;return;}
+    box.hidden=false;
+    const r=flightFormResult();
+    if(!r){box.className='flight-summary is-error';box.textContent='到着時刻を確認してください（飛行時間が22時間以内になる時刻にしてください）';return;}
+    const diff=tzOffsetMin(f.arrTz.value,r.arrMs)-tzOffsetMin(f.depTz.value,r.depMs),dayGap=r.arriveDay-Number(f.day.value);
+    const dateText=fmtDate(dateAt(r.arriveDay),{month:'numeric',day:'numeric',weekday:'short'});
+    box.className='flight-summary';
+    box.innerHTML=`<b>✈ 飛行時間 ${Math.floor(r.minutes/60)}時間${String(r.minutes%60).padStart(2,'0')}分</b><span>到着 ${esc(dateText)}${dayGap===0?'（同じ日付）':dayGap>0?`（${dayGap===1?'翌日':dayGap+'日後'}）`:'（日付が戻ります）'} ${esc(f.end.value)}・${esc(tzName(f.arrTz.value))}時間</span><span>${esc(tzName(f.depTz.value))}→${esc(tzName(f.arrTz.value))}：${esc(tzDiffText(diff))}</span>`;
   }
   function syncTransferFormMode(fromUser){
     const f=$('#transferForm').elements,flight=f.mode.value==='flight';
-    $('#transferArriveWrap').hidden=!flight;
+    $('#transferTzWrap').hidden=!flight;
     $('#transferFlightHint').hidden=!flight;
     $('#transferLineLabel').textContent=flight?'便名・航空会社':'予定名・路線名';
     f.line.placeholder=flight?'例：JL782（JAL）':'例：ディナー予約／TheBus 2番';
     f.from.placeholder=flight?'例：成田空港（NRT）':'例：ホテル';
     f.to.placeholder=flight?'例：ホノルル空港（HNL）':'例：ワイキキビーチ';
-    $('#transferStartLabel').textContent=flight?'出発時刻（現地）':'出発時刻';
-    $('#transferEndLabel').textContent=flight?'到着時刻（現地）':'到着時刻';
+    $('#transferStartLabel').textContent=flight?'出発時刻（出発地の現地時間）':'出発時刻';
+    $('#transferEndLabel').textContent=flight?'到着時刻（到着地の現地時間）':'到着時刻';
     if(fromUser&&flight)f.locked.checked=true;
+    renderZoneOptions(f.day.value,f.zone.value);
+    updateFlightSummary();
   }
   function saveTransfer(event){
     event.preventDefault();
     const f=event.currentTarget.elements;
-    const start=transferMinutes(f.start.value),end=transferMinutes(f.end.value),day=Number(f.day.value);
+    let start=transferMinutes(f.start.value),end=transferMinutes(f.end.value);const day=Number(f.day.value);
     const error=$('#transferError');
     const fail=message=>{error.textContent=message;error.hidden=false;};
     const mode=TRANSFER_MODES[f.mode.value]?f.mode.value:'other',flight=mode==='flight';
-    const arriveRaw=Number(f.arriveDay?.value),arriveDay=flight&&Number.isInteger(arriveRaw)&&arriveRaw>=day&&arriveRaw<=day+2&&arriveRaw<dayCount()?arriveRaw:day;
     if(!Number.isInteger(day)||day<0||day>=dayCount())return fail('日付を選び直してください');
     if(start==null||end==null)return fail('時刻を入力してください');
-    if(!flight&&end<=start)return fail('到着時刻は出発時刻より後にしてください');
-    if(flight&&arriveDay===day&&end===start)return fail('出発時刻と到着時刻が同じです');
-    const record={id:f.id.value||id(),day,mode,start,end,arriveDay,locked:flight?(f.locked?f.locked.checked:true):!!f.locked?.checked,
+    const record={id:f.id.value||id(),day,mode,start,end,arriveDay:day,locked:flight?(f.locked?f.locked.checked:true):!!f.locked?.checked,
       from:f.from.value.trim().slice(0,100),to:f.to.value.trim().slice(0,100),line:f.line.value.trim().slice(0,100),note:f.note.value.trim().slice(0,240)};
-    if(transferRecordConflict(record))return fail('同じ時間帯に別の予定があります。時刻を調整してください');
-    undoSnapshot=structuredClone(state);undoMessage='移動の登録を戻しました';
-    state.transfers=(state.transfers||[]).filter(t=>t.id!==record.id).concat(record);
+    if(flight){
+      const depTz=f.depTz?.value,arrTz=f.arrTz?.value;
+      if(!validTz(depTz)||!validTz(arrTz))return fail('出発地と到着地の時間帯を選んでください');
+      const r=computeFlightArrival(day,start,end,depTz,arrTz);
+      if(!r)return fail('到着時刻を確認してください（飛行時間が22時間以内になる時刻にしてください）');
+      Object.assign(record,{depTz,arrTz,arriveDay:r.arriveDay});
+    }else{
+      if(tzActive()){const s=daySheet(day),zone=s.split&&validTz(f.zone?.value)?f.zone.value:s.tzEnd;record.start=localToSheet(day,start,zone);record.end=localToSheet(day,end,zone);}
+      if(record.end<=record.start)return fail('到着時刻は出発時刻より後にしてください');
+    }
+    const before=structuredClone(state),previous=state.transfers||[],captured=captureLocalTimes();
+    state.transfers=previous.filter(t=>t.id!==record.id).concat(record);
+    const moved=flight||previous.some(t=>t.id===record.id&&t.mode==='flight')?restoreLocalTimes(captured.filter(item=>item.obj!==record)):0;
+    if(transferRecordConflict(record)){for(const item of captured)item.obj[item.key]=item.orig;state.transfers=previous;tzMemo=null;return fail('同じ時間帯に別の予定があります。時刻を調整してください');}
+    undoSnapshot=before;undoMessage='移動の登録を戻しました';
     selectedDay=record.day;
-    closeModal($('#transferBackdrop'));persist();renderTimeline();renderItinerary();
-    showToast(flight?'フライトを保存しました':'予定を保存しました');
+    closeModal($('#transferBackdrop'));persist();
+    if(flight&&typeof renderAll==='function')renderAll();else{renderTimeline();renderItinerary();}
+    showToast(flight?(moved?`フライトを保存しました（${moved}件の時刻を現地時間に合わせました）`:'フライトを保存しました'):'予定を保存しました');
   }
   function deleteTransfer(){
     const idValue=$('#transferForm').elements.id.value;
     if(!idValue)return;
     undoSnapshot=structuredClone(state);undoMessage='移動の削除を戻しました';
+    const removed=state.transfers.find(t=>t.id===idValue),captured=captureLocalTimes();
     state.transfers=state.transfers.filter(t=>t.id!==idValue);
-    closeModal($('#transferBackdrop'));persist();renderTimeline();renderItinerary();showUndoToast('移動を削除しました');
+    if(removed?.mode==='flight')restoreLocalTimes(captured);
+    closeModal($('#transferBackdrop'));persist();renderTimeline();renderItinerary();if(removed?.mode==='flight'&&typeof renderAll==='function')renderAll();showUndoToast('移動を削除しました');
   }
   function bindTransfers(){
     $('#transferForm').onsubmit=saveTransfer;
@@ -478,11 +679,11 @@
       const day=Number(e.target.value);
       if(Number.isInteger(day)&&day>=0&&day<dayCount()){
         $('#transferDateLabel').textContent=fmtDate(dateAt(day),{month:'long',day:'numeric',weekday:'short'});
-        const f=$('#transferForm').elements,offset=Math.max(0,Number(f.arriveDay.value)-Number(f.arriveDay.options[0]?.value||day));
-        renderTransferArriveOptions(day,day+offset);
+        const f=$('#transferForm').elements;renderZoneOptions(day,f.zone.value);updateFlightSummary();
       }
     };
     $('#transferForm').elements.mode.addEventListener('change',()=>syncTransferFormMode(true));
+    for(const name of ['start','end','depTz','arrTz'])$('#transferForm').elements[name].addEventListener(name.endsWith('Tz')?'change':'input',updateFlightSummary);
     $('#itineraryContent').addEventListener('click',e=>{
       const add=e.target.closest('[data-add-transfer]');
       if(add){openTransfer(Number(add.dataset.addTransfer));return;}
@@ -714,9 +915,10 @@
       if(!isFood(p)||p.day!==day||p.start==null)return false;
       const kind=validMealType(p.mealType);
       if(kind)return kind===type;
-      if(type==='breakfast')return p.start<11*60;
-      if(type==='lunch')return p.start>=11*60&&p.start<16*60;
-      return type==='dinner'&&p.start>=16*60;
+      const local=sheetLocal(day,p.start).min;
+      if(type==='breakfast')return local<11*60;
+      if(type==='lunch')return local>=11*60&&local<16*60;
+      return type==='dinner'&&local>=16*60;
     }).sort((a,b)=>a.start-b.start);
     if(!matches.length)return null;
     return {places:matches,start:matches[0].start,name:matches.length===1?matches[0].name:matches[0].name+' ほか'+(matches.length-1)+'件'};
@@ -756,7 +958,7 @@
     panel.hidden=!hasTripDates();if(panel.hidden)return;
     panel.innerHTML=MEALS.map(([type,label])=>{
       const detail=displayMeal(selectedDay,type);
-      const time=detail.planned?fmtTime(detail.planned.start):'';
+      const time=detail.planned?fmtTime(detail.planned.start,detail.planned.places[0]?.day):'';
       return '<button type="button" data-edit-meal="'+type+'" class="day-meal-pill '+(detail.location?'is-set ':'')+(detail.planned?'is-planned':'')+'" title="'+esc(label+' · 食べる場所：'+(detail.location||'未定'))+'">'+
         '<b class="day-meal-label">'+label+'</b><span class="day-meal-content"><small>場所</small>'+mealVenueMarkup(detail)+
         (detail.detail?'<span class="day-meal-detail">'+esc(detail.detail)+'</span>':'')+'</span>'+
@@ -768,7 +970,7 @@
     const foods=foodPlaces();
     $('#mealEditorRows').innerHTML=MEALS.map(([type,label])=>{
       const planned=scheduledMeal(selectedDay,type);
-      if(planned)return '<div class="meal-editor-row meal-editor-scheduled"><div class="meal-editor-planned"><b>'+label+'・食べる場所</b><span>'+esc(fmtTime(planned.start)+'  '+planned.name)+'</span></div><button type="button" class="meal-jump" data-meal-jump="'+type+'">パズルで調整 →</button></div>';
+      if(planned)return '<div class="meal-editor-row meal-editor-scheduled"><div class="meal-editor-planned"><b>'+label+'・食べる場所</b><span>'+esc(fmtTime(planned.start,planned.places[0]?.day)+'  '+planned.name)+'</span></div><button type="button" class="meal-jump" data-meal-jump="'+type+'">パズルで調整 →</button></div>';
       const meal=mealAt(selectedDay,type),linked=foods.find(p=>p.id===meal?.placeId),
         custom=!!meal&&!linked;
       const opts=foods.map(p=>'<option value="place:'+esc(p.id)+'" '+(linked?.id===p.id?'selected':'')+'>'+esc(p.name)+'</option>').join('');
@@ -783,7 +985,7 @@
   function openMealEditor(){if(!hasTripDates()){requestTripDates();return;}renderMealEditor();openModal($('#mealsBackdrop'));}
   function mealsSummary(day){
     return '<div class="itinerary-meals">'+MEALS.map(([type,label])=>{
-      const detail=displayMeal(day,type),time=detail.planned?fmtTime(detail.planned.start):'';
+      const detail=displayMeal(day,type),time=detail.planned?fmtTime(detail.planned.start,detail.planned.places[0]?.day):'';
       return '<button type="button" class="itinerary-meal-card '+(detail.location?'has-venue ':'')+(detail.planned?'is-planned':'')+'" data-open-day-meal="'+day+'" aria-label="'+(day+1)+'日目の'+label+'・食べる場所を編集">'+
         '<span class="itinerary-meal-label">'+label+'</span><span class="itinerary-meal-body"><small>食べる場所</small>'+mealVenueMarkup(detail)+
         (detail.detail?'<em>'+esc(detail.detail)+'</em>':'')+'</span>'+
@@ -905,21 +1107,22 @@
   function renderDays(){const count=dayCount();$('#autoArrange').disabled=!count;$('#dayClear').disabled=!count;if(!count){selectedDay=0;$('#dayTabs').innerHTML='';$('#dayContext').innerHTML=tripDatesButton();$('#selectedDateLabel').textContent='日程未設定';$('#placedCount').textContent='';renderDayMeals();return;}if(selectedDay>=count)selectedDay=count-1;$('#dayTabs').innerHTML=Array.from({length:count},(_,i)=>{const date=dateAt(i);return `<button class="day-tab ${i===selectedDay?'selected':''} ${state.places.some(p=>p.day===i&&p.start!=null)?'has-place':''}" data-day="${i}" role="tab" aria-selected="${i===selectedDay}"><span class="day-week">${i===0?'DAY 1':`DAY ${i+1}`}</span><b class="day-number">${date.getMonth()+1}/${date.getDate()}</b></button>`;}).join('');
     const stay=dateHotel(selectedDay),overview=daySummary(selectedDay);$('#dayContext').innerHTML=`<span class="hotel-symbol">${icon('bed')}</span><span class="day-context-hotel">${stay?`宿泊：${esc(stay.name)}`:'宿泊先未設定'}</span><span class="day-context-date">${fmtDate(dateAt(selectedDay),{month:'long',day:'numeric',weekday:'short'})}</span><button type="button" class="day-context-overview" data-edit-day-summary="${selectedDay}" title="${esc(overview||'その日の概要を書く')}">${overview?esc(overview):'＋ 概要'}</button>`;
     $('#selectedDateLabel').textContent=fmtDate(dateAt(selectedDay),{month:'long',day:'numeric',weekday:'short'});
-    $('#placedCount').textContent=`${state.places.filter(p=>p.day===selectedDay&&p.start!=null).length}件 · 予定・移動${transfersOn(selectedDay).length}件`;renderDayMeals();
+    $('#placedCount').textContent=`${state.places.filter(p=>p.day===selectedDay&&p.start!=null).length}件 · 予定・移動${transfersOn(selectedDay).length}件${dayTzText(selectedDay)}`;renderDayMeals();
   }
-  const START_MIN=6*60, END_MIN=23*60, PX_PER_HOUR=44, PX_PER_MIN=PX_PER_HOUR/60;
-  function renderTimeline(){renderDays();const inner=$('#timelineInner');if(!hasTripDates()){selectedPieceId=null;inner.style.height='100%';inner.innerHTML=emptyTripMarkup();renderTimelineAdjuster();renderTray();return;}inner.innerHTML='';inner.style.height=`${(END_MIN-START_MIN)*PX_PER_MIN}px`;
-    for(let t=START_MIN;t<=END_MIN;t+=60){const y=(t-START_MIN)*PX_PER_MIN;const line=document.createElement('div');line.className='timeline-hour-line';line.style.top=`${y}px`;inner.appendChild(line);if(t<END_MIN){const label=document.createElement('span');label.className='time-label';label.style.top=`${y}px`;label.textContent=`${String(Math.floor(t/60)).padStart(2,'0')}:00`;inner.appendChild(label);const half=document.createElement('div');half.className='timeline-half-line';half.style.top=`${y+PX_PER_HOUR/2}px`;inner.appendChild(half);}}
+  let START_MIN=6*60, END_MIN=23*60;const PX_PER_HOUR=44, PX_PER_MIN=PX_PER_HOUR/60;
+  function renderTimeline(){renderDays();const inner=$('#timelineInner');if(!hasTripDates()){selectedPieceId=null;inner.style.height='100%';inner.innerHTML=emptyTripMarkup();renderTimelineAdjuster();renderTray();return;}inner.innerHTML='';[START_MIN,END_MIN]=dayRange(selectedDay);inner.style.height=`${(END_MIN-START_MIN)*PX_PER_MIN}px`;
+    for(const t of timelineHourMarks(selectedDay)){const y=(t-START_MIN)*PX_PER_MIN;const line=document.createElement('div');line.className='timeline-hour-line';line.style.top=`${y}px`;inner.appendChild(line);if(t<END_MIN){const label=document.createElement('span');label.className='time-label';label.style.top=`${y}px`;label.textContent=fmtTime(t,selectedDay);inner.appendChild(label);const half=document.createElement('div');half.className='timeline-half-line';half.style.top=`${y+PX_PER_HOUR/2}px`;inner.appendChild(half);}}
+    renderTzDividers(inner);
     // The stay duration is presented in the accommodation summary, not as a fabricated 7 AM time event.
     const dayPlaces=state.places.filter(p=>p.day===selectedDay&&p.start!=null).sort(sortPlaces);
-    if(dayPlaces.length===0&&transfersOn(selectedDay).length===0){const hint=document.createElement('div');hint.className='drop-zone-hint';hint.style.top=`${(9*60-START_MIN)*PX_PER_MIN}px`;hint.textContent='空いている時間にピースを置いてください';inner.appendChild(hint);}
-    for(const p of dayPlaces){const c=cat(p.category);const el=document.createElement('article');el.className=`timeline-piece${p.id===selectedPieceId?' selected':''}`;el.dataset.pid=p.id;el.style.setProperty('--piece-color',c.color);el.style.background=c.soft;el.style.top=`${(p.start-START_MIN)*PX_PER_MIN}px`;el.style.height=`${Math.max(28,(p.duration||60)*PX_PER_MIN-3)}px`;el.innerHTML=`${p.photos?.[0]?`<img class="piece-photo" src="${esc(p.photos[0])}" alt="">`:`<span class="piece-photo" style="display:grid;place-items:center;color:${c.color};font-size:13px">${c.icon}</span>`}<span class="piece-info"><span class="piece-time">${fmtTime(p.start)} — ${fmtTime(p.start+(p.duration||60))}</span><span class="piece-title">${esc(p.name)}</span></span><span class="piece-duration">${p.duration||60}分</span>`;inner.appendChild(el);}
+    if(dayPlaces.length===0&&transfersOn(selectedDay).length===0){const hint=document.createElement('div');hint.className='drop-zone-hint';hint.style.top=`${(Math.max(START_MIN,Math.min(END_MIN-60,localToSheet(selectedDay,9*60,daySheet(selectedDay).tzEnd)))-START_MIN)*PX_PER_MIN}px`;hint.textContent='空いている時間にピースを置いてください';inner.appendChild(hint);}
+    for(const p of dayPlaces){const c=cat(p.category);const el=document.createElement('article');el.className=`timeline-piece${p.id===selectedPieceId?' selected':''}`;el.dataset.pid=p.id;el.style.setProperty('--piece-color',c.color);el.style.background=c.soft;el.style.top=`${(p.start-START_MIN)*PX_PER_MIN}px`;el.style.height=`${Math.max(28,(p.duration||60)*PX_PER_MIN-3)}px`;el.innerHTML=`${p.photos?.[0]?`<img class="piece-photo" src="${esc(p.photos[0])}" alt="">`:`<span class="piece-photo" style="display:grid;place-items:center;color:${c.color};font-size:13px">${c.icon}</span>`}<span class="piece-info"><span class="piece-time">${fmtTime(p.start,p.day)} — ${fmtTime(p.start+(p.duration||60),p.day)}</span><span class="piece-title">${esc(p.name)}</span></span><span class="piece-duration">${p.duration||60}分</span>`;inner.appendChild(el);}
     for(const el of inner.querySelectorAll('.timeline-piece')){const place=state.places.find(p=>p.id===el.dataset.pid);for(const edge of ['start','end']){const handle=document.createElement('button');handle.type='button';handle.className=`resize-handle resize-handle--${edge}`;handle.dataset.resizeEdge=edge;handle.hidden=place?.id!==selectedPieceId;handle.title=edge==='start'?'開始時刻を上下にドラッグ':'終了時刻を上下にドラッグ';handle.setAttribute('aria-label',`${place?.name||'予定'}の${edge==='start'?'開始':'終了'}時刻を調整`);handle.innerHTML=`<span class="resize-grip"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v16m-4-12 4-4 4 4m-8 8 4 4 4-4"/></svg><span>${edge==='start'?'開始':'終了'}</span></span>`;el.appendChild(handle);}}
     renderBoardTransfers();
     renderTimelineAdjuster();
     renderTray();
   }
-  function fmtTime(min){return `${String(Math.floor(min/60)).padStart(2,'0')}:${String(min%60).padStart(2,'0')}`;}
+  function fmtTime(min,day){if(day!=null&&Number.isInteger(day)&&tzActive()){const local=sheetLocal(day,min);min=local.min;}min=((Math.round(min)%1440)+1440)%1440;return `${String(Math.floor(min/60)).padStart(2,'0')}:${String(min%60).padStart(2,'0')}`;}
   function renderTray(){
     const items=state.places.filter(p=>p.start==null),tray=$('#trayPieces'),oldScroll=tray.scrollTop;
     $('#trayCount').textContent=items.length;
@@ -944,17 +1147,17 @@
     tray.scrollTop=oldScroll;
     $('#navDot').classList.toggle('visible',items.some(p=>p.mustGo));
   }
-  function placeAtNextSlot(pid){if(!hasTripDates()){requestTripDates();return;}const place=state.places.find(p=>p.id===pid);if(!place||place.start!=null)return;const start=findFreeStart(selectedDay,place.duration||60,mealPreferredTime(place));if(start==null){showToast('この日に置ける空き時間がありません');return;}undoSnapshot=structuredClone(state);place.day=selectedDay;place.start=start;persist();renderAll();checkMustGo();showToast(`${fmtTime(start)} に配置しました`);if(navigator.vibrate)navigator.vibrate(12);}
+  function placeAtNextSlot(pid){if(!hasTripDates()){requestTripDates();return;}const place=state.places.find(p=>p.id===pid);if(!place||place.start!=null)return;const start=findFreeStart(selectedDay,place.duration||60,mealPreferredTime(place));if(start==null){showToast('この日に置ける空き時間がありません');return;}undoSnapshot=structuredClone(state);place.day=selectedDay;place.start=start;persist();renderAll();checkMustGo();showToast(`${fmtTime(start,selectedDay)} に配置しました`);if(navigator.vibrate)navigator.vibrate(12);}
   function renderItinerary(){
     const count=dayCount();if(!count){$('#itineraryContent').innerHTML=emptyTripMarkup();return;}
     $('#itineraryContent').innerHTML=staySummary()+Array.from({length:count},(_,day)=>{
       const date=dateAt(day),stay=dateHotel(day),places=state.places.filter(p=>p.day===day&&p.start!=null).sort(sortPlaces);
       const journeyItems=[...places.map(p=>({start:p.start,html:itineraryStop(p)})),...transfersOn(day).map(t=>({start:transferSortStart(t,day),html:renderTransferRow(t,day)}))].sort((a,b)=>a.start-b.start);
       const heading='<header class="itinerary-day-head"><span class="date-badge"><b>'+date.getDate()+'</b><small>'+new Intl.DateTimeFormat('ja-JP',{weekday:'short'}).format(date)+'</small></span><div class="itinerary-day-title"><h2>'+(day+1)+'日目</h2><p>'+fmtDate(date,{year:'numeric',month:'long',day:'numeric'})+'</p></div>'+(stay?'<span class="day-stay" title="この日の宿泊先">'+icon('bed')+esc(stay.name)+'</span>':'')+'</header>';
-      return '<article class="itinerary-day">'+heading+'<button type="button" class="itinerary-day-overview '+(daySummary(day)?'has-overview':'')+'" data-edit-day-summary="'+day+'" aria-label="'+(day+1)+'日目の概要を編集"><span class="day-overview-label">今日のテーマ</span><span class="day-overview-text">'+(daySummary(day)?esc(daySummary(day)):'＋ その日の概要を書く')+'</span><span class="day-overview-edit">'+(daySummary(day)?'編集':'追加')+'</span></button>'+mealsSummary(day)+'<button type="button" class="itinerary-transfer-add" data-add-transfer="'+day+'">＋ 予定・移動・フライト</button>'+(journeyItems.length?'<div class="itinerary-stops">'+journeyItems.map(entry=>entry.html).join('')+'</div>':'<div class="itinerary-empty">まだ予定がありません</div>')+'</article>';
+      return '<article class="itinerary-day">'+heading+'<button type="button" class="itinerary-day-overview '+(daySummary(day)?'has-overview':'')+'" data-edit-day-summary="'+day+'" aria-label="'+(day+1)+'日目の概要を編集"><span class="day-overview-label">今日のテーマ</span><span class="day-overview-text">'+(daySummary(day)?esc(daySummary(day)):'＋ その日の概要を書く')+'</span><span class="day-overview-edit">'+(daySummary(day)?'編集':'追加')+'</span></button>'+dayTzBanner(day)+mealsSummary(day)+'<button type="button" class="itinerary-transfer-add" data-add-transfer="'+day+'">＋ 予定・移動・フライト</button>'+(journeyItems.length?'<div class="itinerary-stops">'+journeyItems.map(entry=>entry.html).join('')+'</div>':'<div class="itinerary-empty">まだ予定がありません</div>')+'</article>';
     }).join('');
   }
-  function itineraryStop(p){const c=cat(p.category);const query=p.latitude!=null&&p.longitude!=null?`${p.latitude},${p.longitude}`:[p.name,p.address].filter(Boolean).join(' ');const url=`https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(query)}`;return `<div class="itinerary-stop" data-pid="${esc(p.id)}"><time class="stop-time">${fmtTime(p.start)}</time><i class="stop-dot" style="--stop-color:${c.color}"></i><div class="stop-details"><h3><span>${esc(p.name)}</span><button type="button" class="stop-remove" data-unplan="${esc(p.id)}" aria-label="${esc(p.name)}を旅程から外す"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg></button></h3><p>${esc(p.category)}${validMealType(p.mealType)?' · '+MEAL_NAMES[p.mealType]:''} · ${p.duration||60}分${p.booked?' · 予約済み':p.reservationRequired?' · 要予約':''}${p.notes?`<br>${esc(p.notes)}`:''}</p><a class="map-link" href="${esc(url)}" target="_blank" rel="noopener">${icon('map')}${p.address?'場所を確認':'Googleマップで見る'}</a></div>${p.photos?.[0]?`<img class="stop-photo" src="${esc(p.photos[0])}" alt="">`:''}</div>`;}
+  function itineraryStop(p){const c=cat(p.category);const query=p.latitude!=null&&p.longitude!=null?`${p.latitude},${p.longitude}`:[p.name,p.address].filter(Boolean).join(' ');const url=`https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(query)}`;return `<div class="itinerary-stop" data-pid="${esc(p.id)}"><time class="stop-time">${fmtTime(p.start,p.day)}</time><i class="stop-dot" style="--stop-color:${c.color}"></i><div class="stop-details"><h3><span>${esc(p.name)}</span><button type="button" class="stop-remove" data-unplan="${esc(p.id)}" aria-label="${esc(p.name)}を旅程から外す"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg></button></h3><p>${esc(p.category)}${validMealType(p.mealType)?' · '+MEAL_NAMES[p.mealType]:''} · ${p.duration||60}分${p.booked?' · 予約済み':p.reservationRequired?' · 要予約':''}${p.notes?`<br>${esc(p.notes)}`:''}</p><a class="map-link" href="${esc(url)}" target="_blank" rel="noopener">${icon('map')}${p.address?'場所を確認':'Googleマップで見る'}</a></div>${p.photos?.[0]?`<img class="stop-photo" src="${esc(p.photos[0])}" alt="">`:''}</div>`;}
   function renderPacking(){const items=state.packingItems||[];const checked=items.filter(x=>x.checked).length;$('#packingProgress').textContent=`${checked} / ${items.length} 完了`;$('#packingProgressBar').style.width=items.length?`${checked/items.length*100}%`:'0%';const groups=[...new Set(items.map(x=>x.category||'その他'))];$('#packingList').innerHTML=groups.map(group=>`<section class="packing-group"><h3>${esc(group)}</h3><div>${items.filter(x=>(x.category||'その他')===group).map(x=>`<div class="packing-item ${x.checked?'checked':''}"><label class="packing-check-row"><input type="checkbox" data-pack-toggle="${esc(x.id)}" ${x.checked?'checked':''}><span class="packing-check"></span><span class="packing-name">${esc(x.name)}</span></label><button type="button" class="packing-remove" data-pack-remove="${esc(x.id)}" aria-label="${esc(x.name)}を削除">×</button></div>`).join('')}</div></section>`).join('')||'<p class="packing-empty">持ち物はまだありません</p>'; }
   function addPackingItem(event){event.preventDefault();const input=$('#packingName'),name=input.value.trim();if(!name)return;state.packingItems.unshift({id:id(),name,category:'その他',checked:false});input.value='';persist();renderPacking();input.focus({preventScroll:true});}
   function removePackingItem(itemId){state.packingItems=state.packingItems.filter(x=>x.id!==itemId);persist();renderPacking();}
@@ -1521,7 +1724,7 @@
     const panel=$('#timelineAdjuster'),place=state.places.find(p=>p.id===selectedPieceId&&p.day===selectedDay&&p.start!=null);
     panel.hidden=!place;if(!place)return;
     const start=preview?.start??place.start,duration=preview?.duration??(place.duration||60);
-    $('#adjusterName').textContent=place.name;$('#adjusterTime').textContent=`${fmtTime(start)} – ${fmtTime(start+duration)} · ${duration}分`;
+    $('#adjusterName').textContent=place.name;$('#adjusterTime').textContent=`${fmtTime(start,selectedDay)} – ${fmtTime(start+duration,selectedDay)} · ${duration}分`;
     $('[data-duration-delta="-15"]',panel).disabled=duration<=15;
     $('[data-duration-delta="15"]',panel).disabled=start+duration>=END_MIN;
   }
@@ -1700,7 +1903,7 @@
     r.blocked=overlaps(place.day,start,end-start,place.id);r.element.classList.toggle('resize-blocked',r.blocked);if(r.blocked)return;
     r.currentStart=start;r.currentDuration=end-start;
     r.element.style.top=`${(start-START_MIN)*PX_PER_MIN}px`;r.element.style.height=`${Math.max(28,(end-start)*PX_PER_MIN-3)}px`;
-    $('.piece-time',r.element).textContent=`${fmtTime(start)} — ${fmtTime(end)}`;$('.piece-duration',r.element).textContent=`${end-start}分`;
+    $('.piece-time',r.element).textContent=`${fmtTime(start,selectedDay)} — ${fmtTime(end,selectedDay)}`;$('.piece-duration',r.element).textContent=`${end-start}分`;
     renderTimelineAdjuster({start,duration:end-start});
   }
   function cleanupResize(){const r=resizeSession;if(!r)return null;stopTimelineAutoScroll();window.removeEventListener('pointermove',moveResize);window.removeEventListener('pointerup',finishResize);window.removeEventListener('pointercancel',cancelResize);try{r.capture.releasePointerCapture(r.pointerId);}catch{}resizeSession=null;return r;}
@@ -1712,7 +1915,7 @@
     if(!drag)return;const rect=timelineScroll.getBoundingClientRect(),inside=drag.pointerX>=rect.left&&drag.pointerX<=rect.right&&drag.pointerY>=rect.top&&drag.pointerY<=rect.bottom;
     let preview=$('#dragPreview');if(!inside){if(preview)preview.hidden=true;return;}if(!preview){preview=document.createElement('div');preview.id='dragPreview';preview.className='drag-preview';$('#timelineInner').appendChild(preview);}preview.hidden=false;
     const place=state.places.find(p=>p.id===drag.pid),start=proposedDragStart(drag),duration=place?.duration||60;
-    preview.style.top=`${(start-START_MIN)*PX_PER_MIN}px`;preview.style.height=`${Math.max(28,duration*PX_PER_MIN-3)}px`;preview.textContent=`${fmtTime(start)} – ${fmtTime(start+duration)}`;preview.classList.toggle('blocked',overlaps(selectedDay,start,duration,drag.pid));
+    preview.style.top=`${(start-START_MIN)*PX_PER_MIN}px`;preview.style.height=`${Math.max(28,duration*PX_PER_MIN-3)}px`;preview.textContent=`${fmtTime(start,selectedDay)} – ${fmtTime(start+duration,selectedDay)}`;preview.classList.toggle('blocked',overlaps(selectedDay,start,duration,drag.pid));
   }
   function timelineEdgeVelocity(action){const r=timelineScroll.getBoundingClientRect(),edge=Math.min(64,r.height/3);if(action.pointerX<r.left||action.pointerX>r.right||action.pointerY<r.top-12||action.pointerY>r.bottom+12)return 0;const up=Math.max(0,r.top+edge-action.pointerY),down=Math.max(0,action.pointerY-(r.bottom-edge));return Math.max(-420,Math.min(420,(down-up)*8));}
   function updateTimelineAutoScroll(){
@@ -1740,9 +1943,11 @@
   function findFreeStart(day,duration,preferred=null){
     if(!hasTripDates()||day<0||day>=dayCount())return null;
     const options=[];
-    for(let t=START_MIN;t<=END_MIN-duration;t+=15)options.push(t);
+    const [rangeStart,rangeEnd]=dayRange(day),nine=localToSheet(day,9*60,daySheet(day).tzEnd);
+    for(let t=rangeStart;t<=rangeEnd-duration;t+=15)options.push(t);
+    if(preferred!=null)preferred=localToSheet(day,preferred,daySheet(day).tzEnd);
     if(preferred!=null)options.sort((a,b)=>Math.abs(a-preferred)-Math.abs(b-preferred)||a-b);
-    else options.sort((a,b)=>(a<9*60?1:0)-(b<9*60?1:0)||a-b);
+    else options.sort((a,b)=>(a<nine?1:0)-(b<nine?1:0)||a-b);
     for(const t of options)if(!overlaps(day,t,duration,null))return t;
     return null;
   }
@@ -1772,8 +1977,8 @@
       const places=state.places.filter(p=>p.day===d&&p.start!=null);
       lines.push(`${d+1}日目 · ${fmtDate(dateAt(d),{month:'numeric',day:'numeric',weekday:'short'})}${dateHotel(d)?` · ${dateHotel(d).name}`:''}`);
       const entries=[
-        ...places.map(p=>({start:p.start,label:`${fmtTime(p.start)}  ${p.name} (${p.duration}分)`})),
-        ...transfersOn(d).map(t=>({start:transferSortStart(t,d),label:t.mode==='flight'?(t.day===d?`${transferTimeText(t)} ${transferTitle(t)} ${[t.from,t.to].filter(Boolean).join(' → ')}`:`${fmtTime(t.end)}着 ${transferTitle(t)} ${t.to||''}`).trim():`${fmtTime(t.start)}–${fmtTime(t.end)} ${transferLabel(t)} ${[t.from,t.to].filter(Boolean).join(' → ')}${t.line?' · '+t.line:''}`}))
+        ...places.map(p=>({start:p.start,label:`${fmtTime(p.start,p.day)}  ${p.name} (${p.duration}分)`})),
+        ...transfersOn(d).map(t=>({start:transferSortStart(t,d),label:t.mode==='flight'?(t.day===d?`${transferTimeText(t)} ${transferTitle(t)} ${[t.from,t.to].filter(Boolean).join(' → ')}`:`${tEnd(t)}着 ${transferTitle(t)} ${t.to||''}`).trim():`${tStart(t)}–${tEnd(t)} ${transferLabel(t)} ${[t.from,t.to].filter(Boolean).join(' → ')}${t.line?' · '+t.line:''}`}))
       ].sort((x,y)=>x.start-y.start);
       if(entries.length)for(const entry of entries)lines.push('  '+entry.label);
       else lines.push('  予定なし');
@@ -1785,7 +1990,7 @@
   function download(blob,name){const a=document.createElement('a');const url=URL.createObjectURL(blob);a.href=url;a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);}
   async function shareText(){try{if(navigator.share)await navigator.share({title:`${state.destination||'旅行'}の旅程`,text:getShareText()});else{await navigator.clipboard.writeText(getShareText());showToast('旅程テキストをコピーしました');}}catch(e){if(e.name!=='AbortError')showToast('共有できませんでした');}}
   function exportImage(){if(!hasTripDates()){requestTripDates();return;}const canvas=document.createElement('canvas'),ctx=canvas.getContext('2d');canvas.width=1080;canvas.height=1350;ctx.fillStyle='#f5f5f7';ctx.fillRect(0,0,canvas.width,canvas.height);ctx.fillStyle='#1d1d1f';ctx.font='600 32px sans-serif';ctx.fillText('TRIP PLAN',70,84);ctx.font='600 44px sans-serif';ctx.fillText(state.destination,70,157);ctx.font='22px sans-serif';ctx.fillStyle='#7d7d83';ctx.fillText(`${state.startDate} — ${state.endDate}  ·  ${state.travelers}人`,70,204);let y=280;
-    for(let d=0;d<dayCount();d++){const places=state.places.filter(p=>p.day===d&&p.start!=null).sort(sortPlaces);ctx.fillStyle='#e9eff7';ctx.beginPath();ctx.roundRect(60,y,960,places.length?Math.max(116,92+places.length*66):112,22);ctx.fill();ctx.fillStyle='#526e91';ctx.font='600 22px sans-serif';ctx.fillText(`DAY ${d+1}  ·  ${fmtDate(dateAt(d),{month:'short',day:'numeric',weekday:'short'})}`,88,y+42);ctx.fillStyle='#74808d';ctx.font='18px sans-serif';const stay=dateHotel(d);ctx.fillText(stay?`Stay · ${stay.name}`:'',88,y+71);let py=y+112;if(places.length){for(const p of places){ctx.fillStyle='#fff';ctx.beginPath();ctx.roundRect(82,py-24,915,54,14);ctx.fill();ctx.fillStyle='#526e91';ctx.font='600 18px sans-serif';ctx.fillText(fmtTime(p.start),100,py+9);ctx.fillStyle='#1d1d1f';ctx.font='20px sans-serif';ctx.fillText(p.name,210,py+9);ctx.fillStyle='#85858b';ctx.font='15px sans-serif';ctx.fillText(`${p.duration} min`,888,py+8);py+=66;}}y+=places.length?Math.max(135,100+places.length*66):132;if(y>1250)break;}
+    for(let d=0;d<dayCount();d++){const places=state.places.filter(p=>p.day===d&&p.start!=null).sort(sortPlaces);ctx.fillStyle='#e9eff7';ctx.beginPath();ctx.roundRect(60,y,960,places.length?Math.max(116,92+places.length*66):112,22);ctx.fill();ctx.fillStyle='#526e91';ctx.font='600 22px sans-serif';ctx.fillText(`DAY ${d+1}  ·  ${fmtDate(dateAt(d),{month:'short',day:'numeric',weekday:'short'})}`,88,y+42);ctx.fillStyle='#74808d';ctx.font='18px sans-serif';const stay=dateHotel(d);ctx.fillText(stay?`Stay · ${stay.name}`:'',88,y+71);let py=y+112;if(places.length){for(const p of places){ctx.fillStyle='#fff';ctx.beginPath();ctx.roundRect(82,py-24,915,54,14);ctx.fill();ctx.fillStyle='#526e91';ctx.font='600 18px sans-serif';ctx.fillText(fmtTime(p.start,p.day),100,py+9);ctx.fillStyle='#1d1d1f';ctx.font='20px sans-serif';ctx.fillText(p.name,210,py+9);ctx.fillStyle='#85858b';ctx.font='15px sans-serif';ctx.fillText(`${p.duration} min`,888,py+8);py+=66;}}y+=places.length?Math.max(135,100+places.length*66):132;if(y>1250)break;}
     canvas.toBlob(blob=>{if(blob)download(blob,`trip-plan-${state.startDate}.png`);else showToast('画像を書き出せませんでした');},'image/png');}
   function importJSON(file){const reader=new FileReader();reader.onload=()=>{try{const raw=JSON.parse(reader.result);if(!raw||typeof raw!=='object'||!Array.isArray(raw.places))throw new Error();const incoming=normalizeState({...raw,collaboration:state.collaboration});incoming.id=state.id;state=incoming;selectedDay=0;persist();renderAll();showToast('旅程データを読み込みました');}catch{showToast('JSONデータを読み込めませんでした');}};reader.readAsText(file);}
 
